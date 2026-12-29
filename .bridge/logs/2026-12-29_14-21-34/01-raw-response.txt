@@ -1,0 +1,133 @@
+<repo name="TokenVault" id="24078b5c" />
+
+<summary>
+Add ReservationRepository count query and WalletConcurrencyBreakTest using a 20-thread ExecutorService and CountDownLatch to reproduce the lost-update and double-spend bug in naive WalletService.reserve().
+</summary>
+
+<file path="src/main/java/com/tokenvault/repository/ReservationRepository.java" action="update">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.ReservationStatus;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface ReservationRepository extends JpaRepository<Reservation, String> {
+
+    long countByWallet_WalletIdAndStatus(String walletId, ReservationStatus status);
+}
+</file>
+
+<file path="src/test/java/com/tokenvault/WalletConcurrencyBreakTest.java" action="create">
+package com.tokenvault;
+
+import com.tokenvault.domain.ReservationStatus;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import com.tokenvault.service.WalletService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
+
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@SpringBootTest(properties = "spring.datasource.hikari.maximum-pool-size=25")
+@ActiveProfiles("test")
+class WalletConcurrencyBreakTest {
+
+    @Autowired
+    private WalletService walletService;
+
+    @Autowired
+    private WalletRepository walletRepository;
+
+    @Autowired
+    private ReservationRepository reservationRepository;
+
+    @Test
+    void shouldExposeLostUpdateAndDoubleSpendUnder20ConcurrentReserves() throws InterruptedException {
+        String walletId = "wallet-race-" + UUID.randomUUID();
+        long initialBalanceMicros = 1_000_000L; // $1.00
+        long reserveAmountMicros = 200_000L;    // $0.20
+        int threadCount = 20;
+
+        walletService.createWallet(new CreateWalletRequest(walletId, null, initialBalanceMicros));
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch readyLatch = new CountDownLatch(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(threadCount);
+
+        AtomicInteger successCount = new AtomicInteger();
+        AtomicInteger insufficientFundsCount = new AtomicInteger();
+        AtomicInteger otherErrorCount = new AtomicInteger();
+
+        for (int i = 0; i < threadCount; i++) {
+            executor.submit(() -> {
+                readyLatch.countDown();
+                try {
+                    startLatch.await();
+                    walletService.reserve(new ReserveRequest(walletId, reserveAmountMicros));
+                    successCount.incrementAndGet();
+                } catch (InsufficientFundsException ex) {
+                    insufficientFundsCount.incrementAndGet();
+                } catch (Exception ex) {
+                    otherErrorCount.incrementAndGet();
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+        }
+
+        // Wait for all 20 threads to line up at the gate, then fire simultaneously
+        assertTrue(readyLatch.await(10, TimeUnit.SECONDS), "All threads should be ready");
+        startLatch.countDown();
+        assertTrue(doneLatch.await(30, TimeUnit.SECONDS), "All threads should complete");
+        executor.shutdownNow();
+
+        Wallet finalWallet = walletRepository.findById(walletId).orElseThrow();
+        long totalReservedRows = reservationRepository.countByWallet_WalletIdAndStatus(
+                walletId,
+                ReservationStatus.RESERVED
+        );
+
+        System.out.println("================ CONCURRENCY BREAK EXPERIMENT ================");
+        System.out.println("Wallet ID                  : " + walletId);
+        System.out.println("Initial Balance (micros)   : " + initialBalanceMicros + " ($1.00)");
+        System.out.println("Concurrent Requests        : " + threadCount + " x " + reserveAmountMicros + " ($0.20)");
+        System.out.println("Expected Successes         : 5 (Expected available_micros: 0)");
+        System.out.println("--------------------------------------------------------------");
+        System.out.println("Actual Successes           : " + successCount.get());
+        System.out.println("Actual 402 Rejections      : " + insufficientFundsCount.get());
+        System.out.println("Actual Other Errors        : " + otherErrorCount.get());
+        System.out.println("Final available_micros     : " + finalWallet.getAvailableMicros());
+        System.out.println("Final reserved_micros      : " + finalWallet.getReservedMicros());
+        System.out.println("Total RESERVED rows in DB  : " + totalReservedRows);
+        System.out.println("==============================================================");
+
+        // These assertions intentionally FAIL on naive reserve() to prove the bug,
+        // and will turn GREEN once locking (@Version or SELECT ... FOR UPDATE) is added.
+        assertEquals(5, successCount.get(), "Exactly 5 reserves of $0.20 should succeed for a $1.00 wallet");
+        assertEquals(0L, finalWallet.getAvailableMicros(), "Final available_micros should be 0");
+        assertEquals(5L, totalReservedRows, "Exactly 5 RESERVED rows should exist in DB");
+    }
+}
+</file>
+
+<command cwd="." reason="Run the 20-thread concurrency break experiment to observe lost updates and double-spend">
+mvn test -Dtest=WalletConcurrencyBreakTest
+</command>
+
+<patch_complete />

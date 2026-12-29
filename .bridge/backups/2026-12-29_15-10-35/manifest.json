@@ -1,0 +1,51 @@
+{
+  "runId": "2026-12-29_15-10-35",
+  "timestamp": "2026-12-29T09:40:36.998Z",
+  "summary": "Implement the JPA N+1 Break Experiment: enable spring.jpa.show-sql=true, add lazy @OneToMany relationships on Organization and Wallet, expose GET /v1/orgs/{id}/summary with nested lazy traversal, and add OrgSummaryNPlusOneTest seeding 1 org, 15 wallets, and 5 reservations per wallet.",
+  "entries": [
+    {
+      "path": "src/main/resources/application.yml",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/resources/application.yml"
+    },
+    {
+      "path": "src/test/resources/application-test.yml",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/test/resources/application-test.yml"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Organization.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/domain/Organization.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Wallet.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/domain/Wallet.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/OrgSummaryResponse.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/OrganizationService.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/controller/OrganizationController.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/test/java/com/tokenvault/OrgSummaryNPlusOneTest.java",
+      "action": "create",
+      "existedBefore": false
+    }
+  ]
+}

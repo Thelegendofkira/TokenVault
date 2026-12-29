@@ -1,0 +1,440 @@
+<repo name="TokenVault" id="24078b5c" />
+
+<summary>
+Implement the JPA N+1 Break Experiment: enable spring.jpa.show-sql=true, add lazy @OneToMany relationships on Organization and Wallet, expose GET /v1/orgs/{id}/summary with nested lazy traversal, and add OrgSummaryNPlusOneTest seeding 1 org, 15 wallets, and 5 reservations per wallet.
+</summary>
+
+<file path="src/main/resources/application.yml" action="update">
+spring:
+  application:
+    name: token-vault
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5434/tokenvault}
+    username: ${SPRING_DATASOURCE_USERNAME:tokenvault}
+    password: ${SPRING_DATASOURCE_PASSWORD:tokenvault}
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    open-in-view: false
+    show-sql: true
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: true
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+server:
+  port: 8080
+</file>
+
+<file path="src/test/resources/application-test.yml" action="update">
+spring:
+  datasource:
+    url: jdbc:h2:mem:tokenvault;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  jpa:
+    open-in-view: false
+    show-sql: true
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/Organization.java" action="update">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.Id;
+import jakarta.persistence.OneToMany;
+import jakarta.persistence.Table;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+
+@Entity
+@Table(name = "organizations")
+public class Organization {
+
+    @Id
+    @Column(name = "id", length = 64, nullable = false)
+    private String id;
+
+    @Column(name = "name", length = 255, nullable = false)
+    private String name;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @OneToMany(mappedBy = "organization", fetch = FetchType.LAZY)
+    private List<Wallet> wallets = new ArrayList<>();
+
+    protected Organization() {
+    }
+
+    public Organization(String id, String name) {
+        this.id = id;
+        this.name = name;
+        this.createdAt = Instant.now();
+    }
+
+    public String getId() {
+        return id;
+    }
+
+    public String getName() {
+        return name;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+
+    public List<Wallet> getWallets() {
+        return wallets;
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/Wallet.java" action="update">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.OneToMany;
+import jakarta.persistence.Table;
+import jakarta.persistence.Version;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+
+@Entity
+@Table(name = "wallets")
+public class Wallet {
+
+    @Id
+    @Column(name = "wallet_id", length = 64, nullable = false)
+    private String walletId;
+
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "organization_id", nullable = false)
+    private Organization organization;
+
+    @Column(name = "available_micros", nullable = false)
+    private long availableMicros;
+
+    @Column(name = "reserved_micros", nullable = false)
+    private long reservedMicros;
+
+    @Version
+    @Column(name = "version", nullable = false)
+    private long version;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    @OneToMany(mappedBy = "wallet", fetch = FetchType.LAZY)
+    private List<Reservation> reservations = new ArrayList<>();
+
+    protected Wallet() {
+    }
+
+    public Wallet(String walletId, Organization organization, long initialBalanceMicros) {
+        Instant now = Instant.now();
+        this.walletId = walletId;
+        this.organization = organization;
+        this.availableMicros = initialBalanceMicros;
+        this.reservedMicros = 0L;
+        this.version = 0L;
+        this.createdAt = now;
+        this.updatedAt = now;
+    }
+
+    public String getWalletId() {
+        return walletId;
+    }
+
+    public Organization getOrganization() {
+        return organization;
+    }
+
+    public long getAvailableMicros() {
+        return availableMicros;
+    }
+
+    public long getReservedMicros() {
+        return reservedMicros;
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+
+    public Instant getUpdatedAt() {
+        return updatedAt;
+    }
+
+    public List<Reservation> getReservations() {
+        return reservations;
+    }
+
+    public void reserve(long amountMicros) {
+        this.availableMicros = Math.subtractExact(this.availableMicros, amountMicros);
+        this.reservedMicros = Math.addExact(this.reservedMicros, amountMicros);
+        this.updatedAt = Instant.now();
+    }
+
+    public void settle(long reservedAmountMicros, long actualAmountMicros) {
+        this.reservedMicros = Math.subtractExact(this.reservedMicros, reservedAmountMicros);
+        if (actualAmountMicros < reservedAmountMicros) {
+            long refundMicros = Math.subtractExact(reservedAmountMicros, actualAmountMicros);
+            this.availableMicros = Math.addExact(this.availableMicros, refundMicros);
+        } else if (actualAmountMicros > reservedAmountMicros) {
+            long extraChargeMicros = Math.subtractExact(actualAmountMicros, reservedAmountMicros);
+            this.availableMicros = Math.subtractExact(this.availableMicros, extraChargeMicros);
+        }
+        this.updatedAt = Instant.now();
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/dto/OrgSummaryResponse.java" action="create">
+package com.tokenvault.dto;
+
+public record OrgSummaryResponse(
+        String organizationId,
+        String organizationName,
+        int walletCount,
+        int reservationCount,
+        long totalAvailableMicros,
+        long totalReservedMicros,
+        long totalReservationReservedMicros,
+        long totalReservationSettledMicros
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/OrganizationService.java" action="create">
+package com.tokenvault.service;
+
+import com.tokenvault.domain.Organization;
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.OrgSummaryResponse;
+import com.tokenvault.exception.ResourceNotFoundException;
+import com.tokenvault.repository.OrganizationRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+
+@Service
+public class OrganizationService {
+
+    private final OrganizationRepository organizationRepository;
+
+    public OrganizationService(OrganizationRepository organizationRepository) {
+        this.organizationRepository = organizationRepository;
+    }
+
+    @Transactional(readOnly = true)
+    public OrgSummaryResponse getOrganizationSummary(String organizationId) {
+        // Query #1: Load the Organization
+        Organization organization = organizationRepository.findById(organizationId)
+                .orElseThrow(() -> new ResourceNotFoundException("Organization not found: " + organizationId));
+
+        long totalAvailableMicros = 0L;
+        long totalReservedMicros = 0L;
+        long totalReservationReservedMicros = 0L;
+        long totalReservationSettledMicros = 0L;
+        int reservationCount = 0;
+
+        // Query #2: Lazily load all Wallets for this Organization
+        List<Wallet> wallets = organization.getWallets();
+        for (Wallet wallet : wallets) {
+            totalAvailableMicros += wallet.getAvailableMicros();
+            totalReservedMicros += wallet.getReservedMicros();
+
+            // Queries #3 .. #(2 + N): Lazily load Reservations ONE WALLET AT A TIME (N+1 Problem!)
+            List<Reservation> reservations = wallet.getReservations();
+            for (Reservation reservation : reservations) {
+                reservationCount++;
+                totalReservationReservedMicros += reservation.getReservedMicros();
+                totalReservationSettledMicros += reservation.getSettledMicros();
+            }
+        }
+
+        return new OrgSummaryResponse(
+                organization.getId(),
+                organization.getName(),
+                wallets.size(),
+                reservationCount,
+                totalAvailableMicros,
+                totalReservedMicros,
+                totalReservationReservedMicros,
+                totalReservationSettledMicros
+        );
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/controller/OrganizationController.java" action="create">
+package com.tokenvault.controller;
+
+import com.tokenvault.dto.OrgSummaryResponse;
+import com.tokenvault.service.OrganizationService;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/v1/orgs")
+public class OrganizationController {
+
+    private final OrganizationService organizationService;
+
+    public OrganizationController(OrganizationService organizationService) {
+        this.organizationService = organizationService;
+    }
+
+    @GetMapping("/{id}/summary")
+    public ResponseEntity<OrgSummaryResponse> getOrganizationSummary(@PathVariable("id") String id) {
+        return ResponseEntity.ok(organizationService.getOrganizationSummary(id));
+    }
+}
+</file>
+
+<file path="src/test/java/com/tokenvault/OrgSummaryNPlusOneTest.java" action="create">
+package com.tokenvault;
+
+import com.tokenvault.domain.Organization;
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.repository.OrganizationRepository;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import jakarta.persistence.EntityManagerFactory;
+import org.hibernate.SessionFactory;
+import org.hibernate.stat.Statistics;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
+
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("test")
+class OrgSummaryNPlusOneTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Autowired
+    private OrganizationRepository organizationRepository;
+
+    @Autowired
+    private WalletRepository walletRepository;
+
+    @Autowired
+    private ReservationRepository reservationRepository;
+
+    @Autowired
+    private EntityManagerFactory entityManagerFactory;
+
+    @Test
+    void shouldTriggerNPlusOneQueriesWhenFetchingOrgSummary() throws Exception {
+        String orgId = "org-nplus1-" + UUID.randomUUID();
+        int walletCount = 15;
+        int reservationsPerWallet = 5;
+        long initialWalletBalance = 1_000_000L; // $1.00
+        long reservationAmount = 100_000L;      // $0.10
+
+        // Seed 1 Organization with 15 Wallets, each having 5 Reservations (75 total)
+        Organization org = organizationRepository.save(new Organization(orgId, "N+1 Demo Org"));
+
+        for (int w = 1; w <= walletCount; w++) {
+            Wallet wallet = new Wallet(orgId + "-wallet-" + w, org, initialWalletBalance);
+            for (int r = 1; r <= reservationsPerWallet; r++) {
+                wallet.reserve(reservationAmount);
+            }
+            walletRepository.save(wallet);
+
+            for (int r = 1; r <= reservationsPerWallet; r++) {
+                Reservation reservation = new Reservation(
+                        orgId + "-w" + w + "-res-" + r,
+                        wallet,
+                        reservationAmount
+                );
+                reservationRepository.save(reservation);
+            }
+        }
+
+        // Enable & clear Hibernate statistics right before the single GET request
+        SessionFactory sessionFactory = entityManagerFactory.unwrap(SessionFactory.class);
+        Statistics stats = sessionFactory.getStatistics();
+        stats.setStatisticsEnabled(true);
+        stats.clear();
+
+        System.out.println("\n================ START: GET /v1/orgs/" + orgId + "/summary ================");
+
+        mockMvc.perform(get("/v1/orgs/{id}/summary", orgId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.organizationId").value(orgId))
+                .andExpect(jsonPath("$.organizationName").value("N+1 Demo Org"))
+                .andExpect(jsonPath("$.walletCount").value(walletCount))
+                .andExpect(jsonPath("$.reservationCount").value(walletCount * reservationsPerWallet))
+                .andExpect(jsonPath("$.totalAvailableMicros").value(walletCount * (initialWalletBalance - reservationsPerWallet * reservationAmount)))
+                .andExpect(jsonPath("$.totalReservedMicros").value(walletCount * reservationsPerWallet * reservationAmount))
+                .andExpect(jsonPath("$.totalReservationReservedMicros").value(walletCount * reservationsPerWallet * reservationAmount))
+                .andExpect(jsonPath("$.totalReservationSettledMicros").value(0L));
+
+        long preparedStatements = stats.getPrepareStatementCount();
+
+        System.out.println("================= END: GET /v1/orgs/" + orgId + "/summary =================");
+        System.out.println("Total SQL statements executed for 1 GET request: " + preparedStatements);
+        System.out.println("(Expected: 1 org SELECT + 1 wallets SELECT + 15 per-wallet reservations SELECTs = 17)\n");
+
+        assertTrue(
+                preparedStatements >= 17,
+                "Expected N+1 explosion (>= 17 SQL statements), but got: " + preparedStatements
+        );
+    }
+}
+</file>
+
+<command cwd="." reason="Run N+1 Break Experiment test to observe 17 SQL SELECT statements">
+mvn test -Dtest=OrgSummaryNPlusOneTest
+</command>
+
+<patch_complete />

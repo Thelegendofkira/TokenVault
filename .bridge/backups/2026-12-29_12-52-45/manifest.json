@@ -1,0 +1,98 @@
+{
+  "runId": "2026-12-29_12-52-45",
+  "timestamp": "2026-12-29T07:22:46.528Z",
+  "summary": "Add Podman/Docker-compatible docker-compose.yml (Postgres 16 + Kafka KRaft), replace in-memory HashMap repositories with Spring Data JPA and Flyway V1__init.sql (organizations, wallets, reservations), and add @Transactional with naive reserve() logic (no @Version or FOR UPDATE yet).",
+  "entries": [
+    {
+      "path": "docker-compose.yml",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "description.md",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/description.md"
+    },
+    {
+      "path": "pom.xml",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/pom.xml"
+    },
+    {
+      "path": "src/main/resources/application.yml",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/resources/application.yml"
+    },
+    {
+      "path": "src/main/resources/db/migration/V1__init.sql",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Organization.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Wallet.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/domain/Wallet.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Reservation.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/domain/Reservation.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/OrganizationRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/WalletRepository.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/repository/WalletRepository.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/ReservationRepository.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/repository/ReservationRepository.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/CreateWalletRequest.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/dto/CreateWalletRequest.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/WalletResponse.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/dto/WalletResponse.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/WalletService.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/service/WalletService.java"
+    },
+    {
+      "path": "src/test/resources/application-test.yml",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/test/java/com/tokenvault/WalletControllerTest.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/test/java/com/tokenvault/WalletControllerTest.java"
+    }
+  ]
+}

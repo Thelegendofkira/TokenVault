@@ -1,0 +1,137 @@
+{
+  "runId": "2026-12-28_23-13-35",
+  "timestamp": "2026-12-28T17:43:36.788Z",
+  "summary": "Scaffold the TokenVault Spring Boot 3 (Java 21, Maven) application with POST /v1/wallets, POST /v1/reserve, and POST /v1/settle endpoints, integer micro-dollar balances, Jakarta @Valid DTO validation, in-memory HashMap repositories, structured @RestControllerAdvice JSON error handling (400, 402, 404), and MockMvc integration tests.",
+  "entries": [
+    {
+      "path": "description.md",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": ".gitignore",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "pom.xml",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/resources/application.yml",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/TokenVaultApplication.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/ReservationStatus.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Wallet.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Reservation.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/WalletRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/InMemoryWalletRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/ReservationRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/InMemoryReservationRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/CreateWalletRequest.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/WalletResponse.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/ReserveRequest.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/ReserveResponse.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/SettleRequest.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/SettleResponse.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/dto/ApiErrorResponse.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/exception/BadRequestException.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/exception/InsufficientFundsException.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/exception/ResourceNotFoundException.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/exception/GlobalExceptionHandler.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/WalletService.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/controller/WalletController.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/test/java/com/tokenvault/WalletControllerTest.java",
+      "action": "create",
+      "existedBefore": false
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "runId": "2026-12-29_15-13-34",
+  "timestamp": "2026-12-29T09:44:18.879Z",
+  "summary": "Fix N+1 query in GET /v1/orgs/{id}/summary using a single LEFT JOIN FETCH @Query in WalletRepository, update OrganizationService to use it, and assert exactly 1 SQL SELECT in OrgSummaryNPlusOneTest.",
+  "entries": [
+    {
+      "path": "src/main/java/com/tokenvault/repository/WalletRepository.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/repository/WalletRepository.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/OrganizationService.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/service/OrganizationService.java"
+    },
+    {
+      "path": "src/test/java/com/tokenvault/OrgSummaryNPlusOneTest.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/test/java/com/tokenvault/OrgSummaryNPlusOneTest.java"
+    }
+  ]
+}

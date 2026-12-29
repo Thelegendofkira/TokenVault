@@ -1,0 +1,856 @@
+<repo name="TokenVault" id="24078b5c" />
+
+<summary>
+Scaffold the TokenVault Spring Boot 3 (Java 21, Maven) application with POST /v1/wallets, POST /v1/reserve, and POST /v1/settle endpoints, integer micro-dollar balances, Jakarta @Valid DTO validation, in-memory HashMap repositories, structured @RestControllerAdvice JSON error handling (400, 402, 404), and MockMvc integration tests.
+</summary>
+
+<file path="description.md" action="create">
+# TokenVault
+
+TokenVault is a Spring Boot 3 (Java 21, Maven) ledger service for managing pre-funded token/credit wallets using integer micro-dollars (`long`, where `$1 = 1_000_000`).
+
+## Current Architecture (Phase 1)
+- **API Layer:** `POST /v1/wallets`, `POST /v1/reserve`, and `POST /v1/settle` with Jakarta `@Valid` request DTOs.
+- **Service Layer:** Constructor-injected `WalletService` handling wallet creation, fund reservation, and settlement (with unused reserve refunds or overage charges).
+- **Persistence Layer:** In-memory `HashMap` repositories behind repository interfaces (no Postgres or thread-safety yet).
+- **Error Handling:** `@RestControllerAdvice` returning structured JSON payloads for `400 Bad Request`, `402 Payment Required` (Insufficient Funds), and `404 Not Found`.
+</file>
+
+<file path=".gitignore" action="create">
+target/
+out/
+*.log
+.DS_Store
+</file>
+
+<file path="pom.xml" action="create">
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.4.1</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.tokenvault</groupId>
+    <artifactId>token-vault</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <name>token-vault</name>
+    <description>TokenVault micro-dollar wallet reservation and settlement service</description>
+
+    <properties>
+        <java.version>21</java.version>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+</file>
+
+<file path="src/main/resources/application.yml" action="create">
+spring:
+  application:
+    name: token-vault
+
+server:
+  port: 8080
+</file>
+
+<file path="src/main/java/com/tokenvault/TokenVaultApplication.java" action="create">
+package com.tokenvault;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class TokenVaultApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(TokenVaultApplication.class, args);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/ReservationStatus.java" action="create">
+package com.tokenvault.domain;
+
+public enum ReservationStatus {
+    RESERVED,
+    SETTLED
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/Wallet.java" action="create">
+package com.tokenvault.domain;
+
+public class Wallet {
+
+    private final String walletId;
+    private long availableBalanceMicros;
+    private long reservedBalanceMicros;
+
+    public Wallet(String walletId, long initialBalanceMicros) {
+        this.walletId = walletId;
+        this.availableBalanceMicros = initialBalanceMicros;
+        this.reservedBalanceMicros = 0L;
+    }
+
+    public String getWalletId() {
+        return walletId;
+    }
+
+    public long getAvailableBalanceMicros() {
+        return availableBalanceMicros;
+    }
+
+    public long getReservedBalanceMicros() {
+        return reservedBalanceMicros;
+    }
+
+    public void reserve(long amountMicros) {
+        this.availableBalanceMicros = Math.subtractExact(this.availableBalanceMicros, amountMicros);
+        this.reservedBalanceMicros = Math.addExact(this.reservedBalanceMicros, amountMicros);
+    }
+
+    public void settle(long reservedAmountMicros, long actualAmountMicros) {
+        this.reservedBalanceMicros = Math.subtractExact(this.reservedBalanceMicros, reservedAmountMicros);
+        if (actualAmountMicros < reservedAmountMicros) {
+            long refundMicros = Math.subtractExact(reservedAmountMicros, actualAmountMicros);
+            this.availableBalanceMicros = Math.addExact(this.availableBalanceMicros, refundMicros);
+        } else if (actualAmountMicros > reservedAmountMicros) {
+            long extraChargeMicros = Math.subtractExact(actualAmountMicros, reservedAmountMicros);
+            this.availableBalanceMicros = Math.subtractExact(this.availableBalanceMicros, extraChargeMicros);
+        }
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/Reservation.java" action="create">
+package com.tokenvault.domain;
+
+public class Reservation {
+
+    private final String reservationId;
+    private final String walletId;
+    private final long reservedAmountMicros;
+    private long settledAmountMicros;
+    private ReservationStatus status;
+
+    public Reservation(String reservationId, String walletId, long reservedAmountMicros) {
+        this.reservationId = reservationId;
+        this.walletId = walletId;
+        this.reservedAmountMicros = reservedAmountMicros;
+        this.settledAmountMicros = 0L;
+        this.status = ReservationStatus.RESERVED;
+    }
+
+    public String getReservationId() {
+        return reservationId;
+    }
+
+    public String getWalletId() {
+        return walletId;
+    }
+
+    public long getReservedAmountMicros() {
+        return reservedAmountMicros;
+    }
+
+    public long getSettledAmountMicros() {
+        return settledAmountMicros;
+    }
+
+    public ReservationStatus getStatus() {
+        return status;
+    }
+
+    public void markSettled(long actualAmountMicros) {
+        this.settledAmountMicros = actualAmountMicros;
+        this.status = ReservationStatus.SETTLED;
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/WalletRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.Wallet;
+
+import java.util.Optional;
+
+public interface WalletRepository {
+
+    Wallet save(Wallet wallet);
+
+    Optional<Wallet> findById(String walletId);
+
+    boolean existsById(String walletId);
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/InMemoryWalletRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.Wallet;
+import org.springframework.stereotype.Repository;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+
+@Repository
+public class InMemoryWalletRepository implements WalletRepository {
+
+    private final Map<String, Wallet> storage = new HashMap<>();
+
+    @Override
+    public Wallet save(Wallet wallet) {
+        storage.put(wallet.getWalletId(), wallet);
+        return wallet;
+    }
+
+    @Override
+    public Optional<Wallet> findById(String walletId) {
+        return Optional.ofNullable(storage.get(walletId));
+    }
+
+    @Override
+    public boolean existsById(String walletId) {
+        return storage.containsKey(walletId);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/ReservationRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.Reservation;
+
+import java.util.Optional;
+
+public interface ReservationRepository {
+
+    Reservation save(Reservation reservation);
+
+    Optional<Reservation> findById(String reservationId);
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/InMemoryReservationRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.Reservation;
+import org.springframework.stereotype.Repository;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+
+@Repository
+public class InMemoryReservationRepository implements ReservationRepository {
+
+    private final Map<String, Reservation> storage = new HashMap<>();
+
+    @Override
+    public Reservation save(Reservation reservation) {
+        storage.put(reservation.getReservationId(), reservation);
+        return reservation;
+    }
+
+    @Override
+    public Optional<Reservation> findById(String reservationId) {
+        return Optional.ofNullable(storage.get(reservationId));
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/dto/CreateWalletRequest.java" action="create">
+package com.tokenvault.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.PositiveOrZero;
+
+public record CreateWalletRequest(
+        @NotBlank(message = "walletId must not be blank")
+        String walletId,
+
+        @NotNull(message = "initialBalanceMicros is required")
+        @PositiveOrZero(message = "initialBalanceMicros must not be negative")
+        Long initialBalanceMicros
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/dto/WalletResponse.java" action="create">
+package com.tokenvault.dto;
+
+public record WalletResponse(
+        String walletId,
+        long availableBalanceMicros,
+        long reservedBalanceMicros
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/dto/ReserveRequest.java" action="create">
+package com.tokenvault.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
+
+public record ReserveRequest(
+        @NotBlank(message = "walletId must not be blank")
+        String walletId,
+
+        @NotNull(message = "amountMicros is required")
+        @Positive(message = "amountMicros must be greater than zero")
+        Long amountMicros
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/dto/ReserveResponse.java" action="create">
+package com.tokenvault.dto;
+
+public record ReserveResponse(
+        String reservationId,
+        String walletId,
+        long reservedAmountMicros,
+        long availableBalanceMicros,
+        long totalReservedBalanceMicros,
+        String status
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/dto/SettleRequest.java" action="create">
+package com.tokenvault.dto;
+
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.PositiveOrZero;
+
+public record SettleRequest(
+        @NotBlank(message = "reservationId must not be blank")
+        String reservationId,
+
+        @NotNull(message = "actualAmountMicros is required")
+        @PositiveOrZero(message = "actualAmountMicros must not be negative")
+        Long actualAmountMicros
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/dto/SettleResponse.java" action="create">
+package com.tokenvault.dto;
+
+public record SettleResponse(
+        String reservationId,
+        String walletId,
+        long reservedAmountMicros,
+        long settledAmountMicros,
+        long refundedAmountMicros,
+        long availableBalanceMicros,
+        long totalReservedBalanceMicros,
+        String status
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/dto/ApiErrorResponse.java" action="create">
+package com.tokenvault.dto;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+
+import java.time.Instant;
+import java.util.Map;
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public record ApiErrorResponse(
+        Instant timestamp,
+        int status,
+        String error,
+        String message,
+        String path,
+        Map<String, String> fieldErrors
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/exception/BadRequestException.java" action="create">
+package com.tokenvault.exception;
+
+public class BadRequestException extends RuntimeException {
+
+    public BadRequestException(String message) {
+        super(message);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/exception/InsufficientFundsException.java" action="create">
+package com.tokenvault.exception;
+
+public class InsufficientFundsException extends RuntimeException {
+
+    public InsufficientFundsException(String message) {
+        super(message);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/exception/ResourceNotFoundException.java" action="create">
+package com.tokenvault.exception;
+
+public class ResourceNotFoundException extends RuntimeException {
+
+    public ResourceNotFoundException(String message) {
+        super(message);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/exception/GlobalExceptionHandler.java" action="create">
+package com.tokenvault.exception;
+
+import com.tokenvault.dto.ApiErrorResponse;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.validation.FieldError;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiErrorResponse> handleValidationErrors(
+            MethodArgumentNotValidException ex,
+            HttpServletRequest request
+    ) {
+        Map<String, String> fieldErrors = new LinkedHashMap<>();
+        for (FieldError fieldError : ex.getBindingResult().getFieldErrors()) {
+            fieldErrors.putIfAbsent(fieldError.getField(), fieldError.getDefaultMessage());
+        }
+        return buildErrorResponse(
+                HttpStatus.BAD_REQUEST,
+                "Validation failed",
+                request.getRequestURI(),
+                fieldErrors
+        );
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiErrorResponse> handleMalformedJson(
+            HttpMessageNotReadableException ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.BAD_REQUEST,
+                "Malformed JSON request body",
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    @ExceptionHandler({BadRequestException.class, ArithmeticException.class})
+    public ResponseEntity<ApiErrorResponse> handleBadRequest(
+            RuntimeException ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.BAD_REQUEST,
+                ex.getMessage(),
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    @ExceptionHandler(InsufficientFundsException.class)
+    public ResponseEntity<ApiErrorResponse> handleInsufficientFunds(
+            InsufficientFundsException ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.PAYMENT_REQUIRED,
+                ex.getMessage(),
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleNotFound(
+            ResourceNotFoundException ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.NOT_FOUND,
+                ex.getMessage(),
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    private ResponseEntity<ApiErrorResponse> buildErrorResponse(
+            HttpStatus status,
+            String message,
+            String path,
+            Map<String, String> fieldErrors
+    ) {
+        ApiErrorResponse body = new ApiErrorResponse(
+                Instant.now(),
+                status.value(),
+                status.getReasonPhrase(),
+                message,
+                path,
+                fieldErrors
+        );
+        return ResponseEntity.status(status).body(body);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/WalletService.java" action="create">
+package com.tokenvault.service;
+
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.ReservationStatus;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+import com.tokenvault.dto.SettleRequest;
+import com.tokenvault.dto.SettleResponse;
+import com.tokenvault.dto.WalletResponse;
+import com.tokenvault.exception.BadRequestException;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.exception.ResourceNotFoundException;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import org.springframework.stereotype.Service;
+
+import java.util.UUID;
+
+@Service
+public class WalletService {
+
+    private final WalletRepository walletRepository;
+    private final ReservationRepository reservationRepository;
+
+    public WalletService(
+            WalletRepository walletRepository,
+            ReservationRepository reservationRepository
+    ) {
+        this.walletRepository = walletRepository;
+        this.reservationRepository = reservationRepository;
+    }
+
+    public WalletResponse createWallet(CreateWalletRequest request) {
+        if (walletRepository.existsById(request.walletId())) {
+            throw new BadRequestException("Wallet already exists: " + request.walletId());
+        }
+
+        Wallet wallet = new Wallet(request.walletId(), request.initialBalanceMicros());
+        walletRepository.save(wallet);
+
+        return new WalletResponse(
+                wallet.getWalletId(),
+                wallet.getAvailableBalanceMicros(),
+                wallet.getReservedBalanceMicros()
+        );
+    }
+
+    public ReserveResponse reserve(ReserveRequest request) {
+        Wallet wallet = walletRepository.findById(request.walletId())
+                .orElseThrow(() -> new ResourceNotFoundException("Wallet not found: " + request.walletId()));
+
+        long amountMicros = request.amountMicros();
+        if (wallet.getAvailableBalanceMicros() < amountMicros) {
+            throw new InsufficientFundsException(
+                    "Insufficient funds in wallet '" + wallet.getWalletId()
+                            + "': available=" + wallet.getAvailableBalanceMicros()
+                            + ", requested=" + amountMicros
+            );
+        }
+
+        wallet.reserve(amountMicros);
+        walletRepository.save(wallet);
+
+        Reservation reservation = new Reservation(
+                UUID.randomUUID().toString(),
+                wallet.getWalletId(),
+                amountMicros
+        );
+        reservationRepository.save(reservation);
+
+        return new ReserveResponse(
+                reservation.getReservationId(),
+                wallet.getWalletId(),
+                reservation.getReservedAmountMicros(),
+                wallet.getAvailableBalanceMicros(),
+                wallet.getReservedBalanceMicros(),
+                reservation.getStatus().name()
+        );
+    }
+
+    public SettleResponse settle(SettleRequest request) {
+        Reservation reservation = reservationRepository.findById(request.reservationId())
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Reservation not found: " + request.reservationId()
+                ));
+
+        if (reservation.getStatus() == ReservationStatus.SETTLED) {
+            throw new BadRequestException("Reservation already settled: " + request.reservationId());
+        }
+
+        Wallet wallet = walletRepository.findById(reservation.getWalletId())
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Wallet not found: " + reservation.getWalletId()
+                ));
+
+        long reservedAmountMicros = reservation.getReservedAmountMicros();
+        long actualAmountMicros = request.actualAmountMicros();
+
+        if (actualAmountMicros > reservedAmountMicros) {
+            long extraNeededMicros = Math.subtractExact(actualAmountMicros, reservedAmountMicros);
+            if (wallet.getAvailableBalanceMicros() < extraNeededMicros) {
+                throw new InsufficientFundsException(
+                        "Insufficient available funds to cover settlement overage: available="
+                                + wallet.getAvailableBalanceMicros()
+                                + ", extraNeeded=" + extraNeededMicros
+                );
+            }
+        }
+
+        wallet.settle(reservedAmountMicros, actualAmountMicros);
+        walletRepository.save(wallet);
+
+        reservation.markSettled(actualAmountMicros);
+        reservationRepository.save(reservation);
+
+        long refundedAmountMicros = actualAmountMicros < reservedAmountMicros
+                ? Math.subtractExact(reservedAmountMicros, actualAmountMicros)
+                : 0L;
+
+        return new SettleResponse(
+                reservation.getReservationId(),
+                wallet.getWalletId(),
+                reservedAmountMicros,
+                actualAmountMicros,
+                refundedAmountMicros,
+                wallet.getAvailableBalanceMicros(),
+                wallet.getReservedBalanceMicros(),
+                reservation.getStatus().name()
+        );
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/controller/WalletController.java" action="create">
+package com.tokenvault.controller;
+
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+import com.tokenvault.dto.SettleRequest;
+import com.tokenvault.dto.SettleResponse;
+import com.tokenvault.dto.WalletResponse;
+import com.tokenvault.service.WalletService;
+import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+@RestController
+@RequestMapping("/v1")
+public class WalletController {
+
+    private final WalletService walletService;
+
+    public WalletController(WalletService walletService) {
+        this.walletService = walletService;
+    }
+
+    @PostMapping("/wallets")
+    public ResponseEntity<WalletResponse> createWallet(@Valid @RequestBody CreateWalletRequest request) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(walletService.createWallet(request));
+    }
+
+    @PostMapping("/reserve")
+    public ResponseEntity<ReserveResponse> reserve(@Valid @RequestBody ReserveRequest request) {
+        return ResponseEntity.ok(walletService.reserve(request));
+    }
+
+    @PostMapping("/settle")
+    public ResponseEntity<SettleResponse> settle(@Valid @RequestBody SettleRequest request) {
+        return ResponseEntity.ok(walletService.settle(request));
+    }
+}
+</file>
+
+<file path="src/test/java/com/tokenvault/WalletControllerTest.java" action="create">
+package com.tokenvault;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class WalletControllerTest {
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
+    @Test
+    void shouldCreateWalletReserveAndSettleWithRefund() throws Exception {
+        mockMvc.perform(post("/v1/wallets")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"walletId": "wallet-happy-1", "initialBalanceMicros": 10000000}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.walletId").value("wallet-happy-1"))
+                .andExpect(jsonPath("$.availableBalanceMicros").value(10_000_000L))
+                .andExpect(jsonPath("$.reservedBalanceMicros").value(0L));
+
+        MvcResult reserveResult = mockMvc.perform(post("/v1/reserve")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"walletId": "wallet-happy-1", "amountMicros": 3000000}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.reservationId").isNotEmpty())
+                .andExpect(jsonPath("$.availableBalanceMicros").value(7_000_000L))
+                .andExpect(jsonPath("$.totalReservedBalanceMicros").value(3_000_000L))
+                .andExpect(jsonPath("$.status").value("RESERVED"))
+                .andReturn();
+
+        JsonNode reserveJson = objectMapper.readTree(reserveResult.getResponse().getContentAsString());
+        String reservationId = reserveJson.get("reservationId").asText();
+
+        mockMvc.perform(post("/v1/settle")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"reservationId": "%s", "actualAmountMicros": 2250000}
+                                """.formatted(reservationId)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.settledAmountMicros").value(2_250_000L))
+                .andExpect(jsonPath("$.refundedAmountMicros").value(750_000L))
+                .andExpect(jsonPath("$.availableBalanceMicros").value(7_750_000L))
+                .andExpect(jsonPath("$.totalReservedBalanceMicros").value(0L))
+                .andExpect(jsonPath("$.status").value("SETTLED"));
+    }
+
+    @Test
+    void shouldReturn400ForBlankIdOrNegativeAmount() throws Exception {
+        mockMvc.perform(post("/v1/wallets")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"walletId": "   ", "initialBalanceMicros": -500}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.fieldErrors.walletId").exists())
+                .andExpect(jsonPath("$.fieldErrors.initialBalanceMicros").exists());
+    }
+
+    @Test
+    void shouldReturn402WhenInsufficientFunds() throws Exception {
+        mockMvc.perform(post("/v1/wallets")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"walletId": "wallet-low-1", "initialBalanceMicros": 1000000}
+                                """))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post("/v1/reserve")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"walletId": "wallet-low-1", "amountMicros": 2000000}
+                                """))
+                .andExpect(status().isPaymentRequired())
+                .andExpect(jsonPath("$.status").value(402))
+                .andExpect(jsonPath("$.error").value("Payment Required"));
+    }
+
+    @Test
+    void shouldReturn404WhenWalletOrReservationNotFound() throws Exception {
+        mockMvc.perform(post("/v1/reserve")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"walletId": "does-not-exist", "amountMicros": 100000}
+                                """))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404))
+                .andExpect(jsonPath("$.error").value("Not Found"));
+
+        mockMvc.perform(post("/v1/settle")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"reservationId": "missing-res-id", "actualAmountMicros": 100000}
+                                """))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404));
+    }
+}
+</file>
+
+<command cwd="." reason="Compile and run all TokenVault integration tests with Maven">
+mvn test
+</command>
+
+<patch_complete />

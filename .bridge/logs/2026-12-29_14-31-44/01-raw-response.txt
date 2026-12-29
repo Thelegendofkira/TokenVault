@@ -1,0 +1,926 @@
+<repo name="TokenVault" id="24078b5c" />
+
+<summary>
+Implement both Optimistic Locking (@Version, Flyway V2 migration, @Retryable max 3 attempts, HTTP 409 mapping) and Pessimistic Locking (@Lock PESSIMISTIC_WRITE / SELECT FOR UPDATE) behind Spring @Profile strategies, and add 20-thread concurrency tests for both profiles.
+</summary>
+
+<file path="pom.xml" action="update">
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.4.1</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.tokenvault</groupId>
+    <artifactId>token-vault</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <name>token-vault</name>
+    <description>TokenVault micro-dollar wallet reservation and settlement service</description>
+
+    <properties>
+        <java.version>21</java.version>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-aop</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.retry</groupId>
+            <artifactId>spring-retry</artifactId>
+            <version>2.0.10</version>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-postgresql</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+</file>
+
+<file path="src/main/resources/db/migration/V2__add_wallet_version.sql" action="create">
+ALTER TABLE wallets
+    ADD COLUMN version BIGINT NOT NULL DEFAULT 0;
+</file>
+
+<file path="src/main/java/com/tokenvault/TokenVaultApplication.java" action="update">
+package com.tokenvault;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.retry.annotation.EnableRetry;
+
+@SpringBootApplication
+@EnableRetry
+public class TokenVaultApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(TokenVaultApplication.class, args);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/Wallet.java" action="update">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.Table;
+import jakarta.persistence.Version;
+
+import java.time.Instant;
+
+@Entity
+@Table(name = "wallets")
+public class Wallet {
+
+    @Id
+    @Column(name = "wallet_id", length = 64, nullable = false)
+    private String walletId;
+
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "organization_id", nullable = false)
+    private Organization organization;
+
+    @Column(name = "available_micros", nullable = false)
+    private long availableMicros;
+
+    @Column(name = "reserved_micros", nullable = false)
+    private long reservedMicros;
+
+    @Version
+    @Column(name = "version", nullable = false)
+    private long version;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    protected Wallet() {
+    }
+
+    public Wallet(String walletId, Organization organization, long initialBalanceMicros) {
+        Instant now = Instant.now();
+        this.walletId = walletId;
+        this.organization = organization;
+        this.availableMicros = initialBalanceMicros;
+        this.reservedMicros = 0L;
+        this.version = 0L;
+        this.createdAt = now;
+        this.updatedAt = now;
+    }
+
+    public String getWalletId() {
+        return walletId;
+    }
+
+    public Organization getOrganization() {
+        return organization;
+    }
+
+    public long getAvailableMicros() {
+        return availableMicros;
+    }
+
+    public long getReservedMicros() {
+        return reservedMicros;
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+
+    public Instant getUpdatedAt() {
+        return updatedAt;
+    }
+
+    public void reserve(long amountMicros) {
+        this.availableMicros = Math.subtractExact(this.availableMicros, amountMicros);
+        this.reservedMicros = Math.addExact(this.reservedMicros, amountMicros);
+        this.updatedAt = Instant.now();
+    }
+
+    public void settle(long reservedAmountMicros, long actualAmountMicros) {
+        this.reservedMicros = Math.subtractExact(this.reservedMicros, reservedAmountMicros);
+        if (actualAmountMicros < reservedAmountMicros) {
+            long refundMicros = Math.subtractExact(reservedAmountMicros, actualAmountMicros);
+            this.availableMicros = Math.addExact(this.availableMicros, refundMicros);
+        } else if (actualAmountMicros > reservedAmountMicros) {
+            long extraChargeMicros = Math.subtractExact(actualAmountMicros, reservedAmountMicros);
+            this.availableMicros = Math.subtractExact(this.availableMicros, extraChargeMicros);
+        }
+        this.updatedAt = Instant.now();
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/WalletRepository.java" action="update">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.Wallet;
+import jakarta.persistence.LockModeType;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.util.Optional;
+
+public interface WalletRepository extends JpaRepository<Wallet, String> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT w FROM Wallet w WHERE w.walletId = :walletId")
+    Optional<Wallet> findByIdForUpdate(@Param("walletId") String walletId);
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/exception/GlobalExceptionHandler.java" action="update">
+package com.tokenvault.exception;
+
+import com.tokenvault.dto.ApiErrorResponse;
+import jakarta.persistence.OptimisticLockException;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.validation.FieldError;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiErrorResponse> handleValidationErrors(
+            MethodArgumentNotValidException ex,
+            HttpServletRequest request
+    ) {
+        Map<String, String> fieldErrors = new LinkedHashMap<>();
+        for (FieldError fieldError : ex.getBindingResult().getFieldErrors()) {
+            fieldErrors.putIfAbsent(fieldError.getField(), fieldError.getDefaultMessage());
+        }
+        return buildErrorResponse(
+                HttpStatus.BAD_REQUEST,
+                "Validation failed",
+                request.getRequestURI(),
+                fieldErrors
+        );
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiErrorResponse> handleMalformedJson(
+            HttpMessageNotReadableException ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.BAD_REQUEST,
+                "Malformed JSON request body",
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    @ExceptionHandler({BadRequestException.class, ArithmeticException.class})
+    public ResponseEntity<ApiErrorResponse> handleBadRequest(
+            RuntimeException ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.BAD_REQUEST,
+                ex.getMessage(),
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    @ExceptionHandler(InsufficientFundsException.class)
+    public ResponseEntity<ApiErrorResponse> handleInsufficientFunds(
+            InsufficientFundsException ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.PAYMENT_REQUIRED,
+                ex.getMessage(),
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleNotFound(
+            ResourceNotFoundException ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.NOT_FOUND,
+                ex.getMessage(),
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    @ExceptionHandler({
+            ObjectOptimisticLockingFailureException.class,
+            OptimisticLockingFailureException.class,
+            OptimisticLockException.class
+    })
+    public ResponseEntity<ApiErrorResponse> handleOptimisticLockConflict(
+            Exception ex,
+            HttpServletRequest request
+    ) {
+        return buildErrorResponse(
+                HttpStatus.CONFLICT,
+                "Concurrent modification detected on wallet; please retry",
+                request.getRequestURI(),
+                null
+        );
+    }
+
+    private ResponseEntity<ApiErrorResponse> buildErrorResponse(
+            HttpStatus status,
+            String message,
+            String path,
+            Map<String, String> fieldErrors
+    ) {
+        ApiErrorResponse body = new ApiErrorResponse(
+                Instant.now(),
+                status.value(),
+                status.getReasonPhrase(),
+                message,
+                path,
+                fieldErrors
+        );
+        return ResponseEntity.status(status).body(body);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/ReservationStrategy.java" action="create">
+package com.tokenvault.service;
+
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+
+public interface ReservationStrategy {
+
+    ReserveResponse reserve(ReserveRequest request);
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/PessimisticReservationStrategy.java" action="create">
+package com.tokenvault.service;
+
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.exception.ResourceNotFoundException;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import org.springframework.context.annotation.Profile;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.UUID;
+
+@Service
+@Profile("!optimistic")
+public class PessimisticReservationStrategy implements ReservationStrategy {
+
+    private final WalletRepository walletRepository;
+    private final ReservationRepository reservationRepository;
+
+    public PessimisticReservationStrategy(
+            WalletRepository walletRepository,
+            ReservationRepository reservationRepository
+    ) {
+        this.walletRepository = walletRepository;
+        this.reservationRepository = reservationRepository;
+    }
+
+    @Override
+    @Transactional
+    public ReserveResponse reserve(ReserveRequest request) {
+        Wallet wallet = walletRepository.findByIdForUpdate(request.walletId())
+                .orElseThrow(() -> new ResourceNotFoundException("Wallet not found: " + request.walletId()));
+
+        long amountMicros = request.amountMicros();
+        if (wallet.getAvailableMicros() < amountMicros) {
+            throw new InsufficientFundsException(
+                    "Insufficient funds in wallet '" + wallet.getWalletId()
+                            + "': available=" + wallet.getAvailableMicros()
+                            + ", requested=" + amountMicros
+            );
+        }
+
+        wallet.reserve(amountMicros);
+        walletRepository.save(wallet);
+
+        Reservation reservation = new Reservation(
+                UUID.randomUUID().toString(),
+                wallet,
+                amountMicros
+        );
+        reservationRepository.save(reservation);
+
+        return new ReserveResponse(
+                reservation.getReservationId(),
+                wallet.getWalletId(),
+                reservation.getReservedMicros(),
+                wallet.getAvailableMicros(),
+                wallet.getReservedMicros(),
+                reservation.getStatus().name()
+        );
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/OptimisticReservationExecutor.java" action="create">
+package com.tokenvault.service;
+
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.exception.ResourceNotFoundException;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.UUID;
+
+@Component
+public class OptimisticReservationExecutor {
+
+    private final WalletRepository walletRepository;
+    private final ReservationRepository reservationRepository;
+
+    public OptimisticReservationExecutor(
+            WalletRepository walletRepository,
+            ReservationRepository reservationRepository
+    ) {
+        this.walletRepository = walletRepository;
+        this.reservationRepository = reservationRepository;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public ReserveResponse executeReserve(ReserveRequest request) {
+        Wallet wallet = walletRepository.findById(request.walletId())
+                .orElseThrow(() -> new ResourceNotFoundException("Wallet not found: " + request.walletId()));
+
+        long amountMicros = request.amountMicros();
+        if (wallet.getAvailableMicros() < amountMicros) {
+            throw new InsufficientFundsException(
+                    "Insufficient funds in wallet '" + wallet.getWalletId()
+                            + "': available=" + wallet.getAvailableMicros()
+                            + ", requested=" + amountMicros
+            );
+        }
+
+        wallet.reserve(amountMicros);
+        walletRepository.saveAndFlush(wallet);
+
+        Reservation reservation = new Reservation(
+                UUID.randomUUID().toString(),
+                wallet,
+                amountMicros
+        );
+        reservationRepository.saveAndFlush(reservation);
+
+        return new ReserveResponse(
+                reservation.getReservationId(),
+                wallet.getWalletId(),
+                reservation.getReservedMicros(),
+                wallet.getAvailableMicros(),
+                wallet.getReservedMicros(),
+                reservation.getStatus().name()
+        );
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/OptimisticReservationStrategy.java" action="create">
+package com.tokenvault.service;
+
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+import jakarta.persistence.OptimisticLockException;
+import org.springframework.context.annotation.Profile;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.retry.annotation.Retryable;
+import org.springframework.stereotype.Service;
+
+@Service
+@Profile("optimistic")
+public class OptimisticReservationStrategy implements ReservationStrategy {
+
+    private final OptimisticReservationExecutor executor;
+
+    public OptimisticReservationStrategy(OptimisticReservationExecutor executor) {
+        this.executor = executor;
+    }
+
+    @Override
+    @Retryable(
+            retryFor = {
+                    ObjectOptimisticLockingFailureException.class,
+                    OptimisticLockingFailureException.class,
+                    OptimisticLockException.class
+            },
+            maxAttempts = 3,
+            backoff = @Backoff(delay = 15, maxDelay = 60, multiplier = 2, random = true)
+    )
+    public ReserveResponse reserve(ReserveRequest request) {
+        return executor.executeReserve(request);
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/WalletService.java" action="update">
+package com.tokenvault.service;
+
+import com.tokenvault.domain.Organization;
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.ReservationStatus;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+import com.tokenvault.dto.SettleRequest;
+import com.tokenvault.dto.SettleResponse;
+import com.tokenvault.dto.WalletResponse;
+import com.tokenvault.exception.BadRequestException;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.exception.ResourceNotFoundException;
+import com.tokenvault.repository.OrganizationRepository;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class WalletService {
+
+    private static final String DEFAULT_ORG_ID = "default-org";
+
+    private final OrganizationRepository organizationRepository;
+    private final WalletRepository walletRepository;
+    private final ReservationRepository reservationRepository;
+    private final ReservationStrategy reservationStrategy;
+
+    public WalletService(
+            OrganizationRepository organizationRepository,
+            WalletRepository walletRepository,
+            ReservationRepository reservationRepository,
+            ReservationStrategy reservationStrategy
+    ) {
+        this.organizationRepository = organizationRepository;
+        this.walletRepository = walletRepository;
+        this.reservationRepository = reservationRepository;
+        this.reservationStrategy = reservationStrategy;
+    }
+
+    @Transactional
+    public WalletResponse createWallet(CreateWalletRequest request) {
+        if (walletRepository.existsById(request.walletId())) {
+            throw new BadRequestException("Wallet already exists: " + request.walletId());
+        }
+
+        String orgId = (request.organizationId() == null || request.organizationId().isBlank())
+                ? DEFAULT_ORG_ID
+                : request.organizationId();
+
+        Organization organization = organizationRepository.findById(orgId)
+                .orElseThrow(() -> new ResourceNotFoundException("Organization not found: " + orgId));
+
+        Wallet wallet = new Wallet(request.walletId(), organization, request.initialBalanceMicros());
+        walletRepository.save(wallet);
+
+        return new WalletResponse(
+                wallet.getWalletId(),
+                organization.getId(),
+                wallet.getAvailableMicros(),
+                wallet.getReservedMicros()
+        );
+    }
+
+    public ReserveResponse reserve(ReserveRequest request) {
+        return reservationStrategy.reserve(request);
+    }
+
+    @Transactional
+    public SettleResponse settle(SettleRequest request) {
+        Reservation reservation = reservationRepository.findById(request.reservationId())
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Reservation not found: " + request.reservationId()
+                ));
+
+        if (reservation.getStatus() == ReservationStatus.SETTLED) {
+            throw new BadRequestException("Reservation already settled: " + request.reservationId());
+        }
+
+        Wallet wallet = walletRepository.findByIdForUpdate(reservation.getWallet().getWalletId())
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Wallet not found: " + reservation.getWallet().getWalletId()
+                ));
+
+        long reservedAmountMicros = reservation.getReservedMicros();
+        long actualAmountMicros = request.actualAmountMicros();
+
+        if (actualAmountMicros > reservedAmountMicros) {
+            long extraNeededMicros = Math.subtractExact(actualAmountMicros, reservedAmountMicros);
+            if (wallet.getAvailableMicros() < extraNeededMicros) {
+                throw new InsufficientFundsException(
+                        "Insufficient available funds to cover settlement overage: available="
+                                + wallet.getAvailableMicros()
+                                + ", extraNeeded=" + extraNeededMicros
+                );
+            }
+        }
+
+        wallet.settle(reservedAmountMicros, actualAmountMicros);
+        walletRepository.save(wallet);
+
+        reservation.markSettled(actualAmountMicros);
+        reservationRepository.save(reservation);
+
+        long refundedAmountMicros = actualAmountMicros < reservedAmountMicros
+                ? Math.subtractExact(reservedAmountMicros, actualAmountMicros)
+                : 0L;
+
+        return new SettleResponse(
+                reservation.getReservationId(),
+                wallet.getWalletId(),
+                reservedAmountMicros,
+                actualAmountMicros,
+                refundedAmountMicros,
+                wallet.getAvailableMicros(),
+                wallet.getReservedMicros(),
+                reservation.getStatus().name()
+        );
+    }
+}
+</file>
+
+<file path="src/test/java/com/tokenvault/WalletPessimisticLockingTest.java" action="create">
+package com.tokenvault;
+
+import com.tokenvault.domain.ReservationStatus;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import com.tokenvault.service.WalletService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
+
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@SpringBootTest(properties = "spring.datasource.hikari.maximum-pool-size=25")
+@ActiveProfiles({"test", "pessimistic"})
+class WalletPessimisticLockingTest {
+
+    @Autowired
+    private WalletService walletService;
+
+    @Autowired
+    private WalletRepository walletRepository;
+
+    @Autowired
+    private ReservationRepository reservationRepository;
+
+    @Test
+    void shouldAllowExactly5ReservesWithPessimisticLocking() throws InterruptedException {
+        String walletId = "wallet-pessimistic-" + UUID.randomUUID();
+        long initialBalanceMicros = 1_000_000L; // $1.00
+        long reserveAmountMicros = 200_000L;    // $0.20
+        int threadCount = 20;
+
+        walletService.createWallet(new CreateWalletRequest(walletId, null, initialBalanceMicros));
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch readyLatch = new CountDownLatch(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(threadCount);
+
+        AtomicInteger successCount = new AtomicInteger();
+        AtomicInteger insufficientFundsCount = new AtomicInteger();
+        AtomicInteger otherErrorCount = new AtomicInteger();
+
+        long startMs = System.currentTimeMillis();
+        for (int i = 0; i < threadCount; i++) {
+            executor.submit(() -> {
+                readyLatch.countDown();
+                try {
+                    startLatch.await();
+                    walletService.reserve(new ReserveRequest(walletId, reserveAmountMicros));
+                    successCount.incrementAndGet();
+                } catch (InsufficientFundsException ex) {
+                    insufficientFundsCount.incrementAndGet();
+                } catch (Exception ex) {
+                    otherErrorCount.incrementAndGet();
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+        }
+
+        assertTrue(readyLatch.await(10, TimeUnit.SECONDS));
+        startLatch.countDown();
+        assertTrue(doneLatch.await(30, TimeUnit.SECONDS));
+        long elapsedMs = System.currentTimeMillis() - startMs;
+        executor.shutdownNow();
+
+        Wallet finalWallet = walletRepository.findById(walletId).orElseThrow();
+        long totalReservedRows = reservationRepository.countByWallet_WalletIdAndStatus(
+                walletId,
+                ReservationStatus.RESERVED
+        );
+
+        System.out.println("============ PESSIMISTIC LOCKING (SELECT FOR UPDATE) ============");
+        System.out.println("Duration (ms)              : " + elapsedMs);
+        System.out.println("Actual Successes           : " + successCount.get());
+        System.out.println("Actual 402 Rejections      : " + insufficientFundsCount.get());
+        System.out.println("Actual Other Errors        : " + otherErrorCount.get());
+        System.out.println("Final available_micros     : " + finalWallet.getAvailableMicros());
+        System.out.println("Final reserved_micros      : " + finalWallet.getReservedMicros());
+        System.out.println("Total RESERVED rows in DB  : " + totalReservedRows);
+        System.out.println("=================================================================");
+
+        assertEquals(5, successCount.get(), "Exactly 5 reserves must succeed");
+        assertEquals(15, insufficientFundsCount.get(), "Exactly 15 reserves must be rejected with 402");
+        assertEquals(0, otherErrorCount.get(), "No unexpected errors should occur");
+        assertEquals(0L, finalWallet.getAvailableMicros(), "Final available_micros must be 0");
+        assertEquals(1_000_000L, finalWallet.getReservedMicros(), "Final reserved_micros must be 1_000_000");
+        assertEquals(5L, totalReservedRows, "Exactly 5 RESERVED rows must exist in DB");
+    }
+}
+</file>
+
+<file path="src/test/java/com/tokenvault/WalletOptimisticLockingTest.java" action="create">
+package com.tokenvault;
+
+import com.tokenvault.domain.ReservationStatus;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import com.tokenvault.service.WalletService;
+import jakarta.persistence.OptimisticLockException;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.test.context.ActiveProfiles;
+
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@SpringBootTest(properties = "spring.datasource.hikari.maximum-pool-size=25")
+@ActiveProfiles({"test", "optimistic"})
+class WalletOptimisticLockingTest {
+
+    @Autowired
+    private WalletService walletService;
+
+    @Autowired
+    private WalletRepository walletRepository;
+
+    @Autowired
+    private ReservationRepository reservationRepository;
+
+    @Test
+    void shouldPreventDoubleSpendAndLostUpdatesWithOptimisticLockingAndRetries() throws InterruptedException {
+        String walletId = "wallet-optimistic-" + UUID.randomUUID();
+        long initialBalanceMicros = 1_000_000L; // $1.00
+        long reserveAmountMicros = 200_000L;    // $0.20
+        int threadCount = 20;
+
+        walletService.createWallet(new CreateWalletRequest(walletId, null, initialBalanceMicros));
+
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch readyLatch = new CountDownLatch(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(threadCount);
+
+        AtomicInteger successCount = new AtomicInteger();
+        AtomicInteger insufficientFundsCount = new AtomicInteger();
+        AtomicInteger conflict409Count = new AtomicInteger();
+        AtomicInteger otherErrorCount = new AtomicInteger();
+
+        long startMs = System.currentTimeMillis();
+        for (int i = 0; i < threadCount; i++) {
+            executor.submit(() -> {
+                readyLatch.countDown();
+                try {
+                    startLatch.await();
+                    walletService.reserve(new ReserveRequest(walletId, reserveAmountMicros));
+                    successCount.incrementAndGet();
+                } catch (InsufficientFundsException ex) {
+                    insufficientFundsCount.incrementAndGet();
+                } catch (OptimisticLockingFailureException | OptimisticLockException ex) {
+                    conflict409Count.incrementAndGet();
+                } catch (Exception ex) {
+                    otherErrorCount.incrementAndGet();
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+        }
+
+        assertTrue(readyLatch.await(10, TimeUnit.SECONDS));
+        startLatch.countDown();
+        assertTrue(doneLatch.await(30, TimeUnit.SECONDS));
+        long elapsedMs = System.currentTimeMillis() - startMs;
+        executor.shutdownNow();
+
+        Wallet finalWallet = walletRepository.findById(walletId).orElseThrow();
+        long totalReservedRows = reservationRepository.countByWallet_WalletIdAndStatus(
+                walletId,
+                ReservationStatus.RESERVED
+        );
+
+        System.out.println("============= OPTIMISTIC LOCKING (@Version + 3 Retries) =============");
+        System.out.println("Duration (ms)              : " + elapsedMs);
+        System.out.println("Actual Successes           : " + successCount.get());
+        System.out.println("Actual 402 Rejections      : " + insufficientFundsCount.get());
+        System.out.println("Actual 409 Conflicts       : " + conflict409Count.get());
+        System.out.println("Actual Other Errors        : " + otherErrorCount.get());
+        System.out.println("Final available_micros     : " + finalWallet.getAvailableMicros());
+        System.out.println("Final reserved_micros      : " + finalWallet.getReservedMicros());
+        System.out.println("Final version              : " + finalWallet.getVersion());
+        System.out.println("Total RESERVED rows in DB  : " + totalReservedRows);
+        System.out.println("=====================================================================");
+
+        int successes = successCount.get();
+        assertTrue(successes >= 1 && successes <= 5, "Must never exceed 5 successes (zero double-spend)");
+        assertEquals(0, otherErrorCount.get(), "No unexpected errors should occur");
+        assertEquals(threadCount, successes + insufficientFundsCount.get() + conflict409Count.get(),
+                "Every thread must end in success, 402, or 409");
+        assertEquals(initialBalanceMicros - (successes * reserveAmountMicros), finalWallet.getAvailableMicros(),
+                "Zero lost updates: available_micros must match exact deductions");
+        assertEquals(successes * reserveAmountMicros, finalWallet.getReservedMicros(),
+                "reserved_micros must match exact successful reservations");
+        assertEquals(successes, totalReservedRows,
+                "RESERVED rows in DB must exactly match successful transactions");
+        assertEquals(initialBalanceMicros, finalWallet.getAvailableMicros() + finalWallet.getReservedMicros(),
+                "Money conservation invariant must hold");
+    }
+}
+</file>
+
+<file path="description.md" action="update">
+# TokenVault
+
+TokenVault is a Spring Boot 3 (Java 21, Maven) ledger service for managing pre-funded token/credit wallets using integer micro-dollars (`long`, where `$1 = 1_000_000`).
+
+## Current Architecture (Phase 3)
+- **Infrastructure:** Podman- and Docker-compatible `docker-compose.yml` running PostgreSQL 16 (host port `5434`) and Apache Kafka (KRaft mode).
+- **Database & Migrations:** Spring Data JPA + Flyway (`V1__init.sql`, `V2__add_wallet_version.sql`) managing `organizations`, `wallets` (`available_micros`, `reserved_micros`, `version`), and `reservations` (`RESERVED`, `SETTLED`).
+- **Concurrency Control (`@Profile`-switched `ReservationStrategy`):**
+  - `pessimistic` (default): `SELECT ... FOR UPDATE` via `@Lock(LockModeType.PESSIMISTIC_WRITE)` in `WalletRepository`.
+  - `optimistic`: `@Version` optimistic locking with `@Retryable` (max 3 attempts) and `409 Conflict` handling in `GlobalExceptionHandler`.
+- **Verification:** 20-thread `CountDownLatch` concurrency tests for both `pessimistic` and `optimistic` profiles.
+</file>
+
+<command cwd="." reason="Remove the superseded break-experiment test now replaced by pessimistic and optimistic locking tests">
+powershell -NoProfile -Command "Remove-Item -Force -ErrorAction SilentlyContinue 'src/test/java/com/tokenvault/WalletConcurrencyBreakTest.java'"
+</command>
+
+<command cwd="." reason="Run all TokenVault tests including both 20-thread Pessimistic and Optimistic locking comparisons">
+mvn test
+</command>
+
+<patch_complete />

@@ -1,0 +1,1970 @@
+<repo name="TokenVault" id="24078b5c" />
+
+<summary>
+Implement Loops 5, 6, and 7: Flyway V3 migration (outbox_events, processed_events, ledger_entries, wallet_spend_analytics, dead_letter_events, reservation expires_at), Transactional Outbox + FOR UPDATE SKIP LOCKED OutboxPublisher, Idempotent LedgerConsumer with @RetryableTopic + @DltHandler, Zombie Hold ReservationExpiryService, pure Mockito unit tests, and full PostgreSQL + Kafka Testcontainers E2E test.
+</summary>
+
+<file path="pom.xml" action="update">
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.4.1</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.tokenvault</groupId>
+    <artifactId>token-vault</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <name>token-vault</name>
+    <description>TokenVault micro-dollar wallet reservation and settlement service</description>
+
+    <properties>
+        <java.version>21</java.version>
+    </properties>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-aop</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.retry</groupId>
+            <artifactId>spring-retry</artifactId>
+            <version>2.0.10</version>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-postgresql</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.awaitility</groupId>
+            <artifactId>awaitility</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-testcontainers</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+</file>
+
+<file path="src/main/resources/application.yml" action="update">
+spring:
+  application:
+    name: token-vault
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5434/tokenvault}
+    username: ${SPRING_DATASOURCE_USERNAME:tokenvault}
+    password: ${SPRING_DATASOURCE_PASSWORD:tokenvault}
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: true
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  kafka:
+    bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+    consumer:
+      group-id: ledger-group
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+
+tokenvault:
+  scheduling:
+    enabled: true
+  outbox:
+    poll-delay-ms: 500
+  expiry:
+    poll-delay-ms: 5000
+
+server:
+  port: 8080
+</file>
+
+<file path="src/test/resources/application-test.yml" action="update">
+spring:
+  datasource:
+    url: jdbc:h2:mem:tokenvault;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
+    username: sa
+    password:
+    driver-class-name: org.h2.Driver
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+  kafka:
+    listener:
+      auto-startup: false
+
+tokenvault:
+  scheduling:
+    enabled: false
+</file>
+
+<file path="src/main/resources/db/migration/V3__outbox_ledger_dlq_and_expiry.sql" action="create">
+-- Loop 7: Add expires_at and EXPIRED status to reservations
+ALTER TABLE reservations
+    ADD COLUMN expires_at TIMESTAMP WITH TIME ZONE;
+
+UPDATE reservations
+SET expires_at = created_at
+WHERE expires_at IS NULL;
+
+ALTER TABLE reservations
+    ALTER COLUMN expires_at SET NOT NULL;
+
+ALTER TABLE reservations
+    DROP CONSTRAINT IF EXISTS reservations_status_check;
+
+ALTER TABLE reservations
+    ADD CONSTRAINT chk_reservations_status CHECK (status IN ('RESERVED', 'SETTLED', 'EXPIRED'));
+
+CREATE INDEX idx_reservations_status_expires_at ON reservations (status, expires_at);
+
+-- Loop 5: Transactional Outbox table
+CREATE TABLE outbox_events (
+    id             VARCHAR(64)              PRIMARY KEY,
+    aggregate_type VARCHAR(64)              NOT NULL,
+    aggregate_id   VARCHAR(64)              NOT NULL,
+    event_type     VARCHAR(64)              NOT NULL,
+    topic          VARCHAR(128)             NOT NULL,
+    partition_key  VARCHAR(64)              NOT NULL,
+    payload        TEXT                     NOT NULL,
+    status         VARCHAR(16)              NOT NULL DEFAULT 'UNSENT' CHECK (status IN ('UNSENT', 'SENT')),
+    created_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    sent_at        TIMESTAMP WITH TIME ZONE
+);
+
+CREATE INDEX idx_outbox_events_status_created_at ON outbox_events (status, created_at);
+
+-- Loop 6: Idempotent consumer deduplication table
+CREATE TABLE processed_events (
+    event_id     VARCHAR(64)              PRIMARY KEY,
+    processed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Loop 6: Immutable audit ledger
+CREATE TABLE ledger_entries (
+    id             VARCHAR(64)              PRIMARY KEY,
+    event_id       VARCHAR(64)              NOT NULL UNIQUE,
+    reservation_id VARCHAR(64)              NOT NULL,
+    wallet_id      VARCHAR(64)              NOT NULL,
+    amount_micros  BIGINT                   NOT NULL,
+    event_type     VARCHAR(64)              NOT NULL,
+    created_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_ledger_entries_wallet_id ON ledger_entries (wallet_id);
+
+-- Loop 6: Total spent analytics per wallet
+CREATE TABLE wallet_spend_analytics (
+    wallet_id          VARCHAR(64)              PRIMARY KEY,
+    total_spent_micros BIGINT                   NOT NULL DEFAULT 0,
+    settlement_count   BIGINT                   NOT NULL DEFAULT 0,
+    updated_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Loop 6: Dead Letter Queue persistence
+CREATE TABLE dead_letter_events (
+    id            VARCHAR(64)              PRIMARY KEY,
+    topic         VARCHAR(128)             NOT NULL,
+    partition_key VARCHAR(128),
+    payload       TEXT                     NOT NULL,
+    error_message TEXT,
+    created_at    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+</file>
+
+<file path="src/main/java/com/tokenvault/config/KafkaConfig.java" action="create">
+package com.tokenvault.config;
+
+import org.apache.kafka.clients.admin.NewTopic;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.kafka.config.TopicBuilder;
+
+@Configuration
+public class KafkaConfig {
+
+    public static final String TOPIC_CREDIT_SETTLED = "credit.settled";
+    public static final String TOPIC_RESERVATION_EXPIRED = "reservation.expired";
+
+    @Bean
+    public NewTopic creditSettledTopic() {
+        return TopicBuilder.name(TOPIC_CREDIT_SETTLED)
+                .partitions(3)
+                .replicas(1)
+                .build();
+    }
+
+    @Bean
+    public NewTopic reservationExpiredTopic() {
+        return TopicBuilder.name(TOPIC_RESERVATION_EXPIRED)
+                .partitions(3)
+                .replicas(1)
+                .build();
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/config/SchedulingConfig.java" action="create">
+package com.tokenvault.config;
+
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.annotation.EnableScheduling;
+
+@Configuration
+@EnableScheduling
+@ConditionalOnProperty(name = "tokenvault.scheduling.enabled", havingValue = "true", matchIfMissing = true)
+public class SchedulingConfig {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/ReservationStatus.java" action="update">
+package com.tokenvault.domain;
+
+public enum ReservationStatus {
+    RESERVED,
+    SETTLED,
+    EXPIRED
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/Reservation.java" action="update">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.Table;
+
+import java.time.Duration;
+import java.time.Instant;
+
+@Entity
+@Table(name = "reservations")
+public class Reservation {
+
+    public static final Duration DEFAULT_HOLD_TTL = Duration.ofMinutes(5);
+
+    @Id
+    @Column(name = "reservation_id", length = 64, nullable = false)
+    private String reservationId;
+
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "wallet_id", nullable = false)
+    private Wallet wallet;
+
+    @Column(name = "reserved_micros", nullable = false)
+    private long reservedMicros;
+
+    @Column(name = "settled_micros", nullable = false)
+    private long settledMicros;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "status", length = 16, nullable = false)
+    private ReservationStatus status;
+
+    @Column(name = "expires_at", nullable = false)
+    private Instant expiresAt;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    protected Reservation() {
+    }
+
+    public Reservation(String reservationId, Wallet wallet, long reservedMicros) {
+        this(reservationId, wallet, reservedMicros, Instant.now().plus(DEFAULT_HOLD_TTL));
+    }
+
+    public Reservation(String reservationId, Wallet wallet, long reservedMicros, Instant expiresAt) {
+        Instant now = Instant.now();
+        this.reservationId = reservationId;
+        this.wallet = wallet;
+        this.reservedMicros = reservedMicros;
+        this.settledMicros = 0L;
+        this.status = ReservationStatus.RESERVED;
+        this.expiresAt = expiresAt;
+        this.createdAt = now;
+        this.updatedAt = now;
+    }
+
+    public String getReservationId() {
+        return reservationId;
+    }
+
+    public Wallet getWallet() {
+        return wallet;
+    }
+
+    public long getReservedMicros() {
+        return reservedMicros;
+    }
+
+    public long getSettledMicros() {
+        return settledMicros;
+    }
+
+    public ReservationStatus getStatus() {
+        return status;
+    }
+
+    public Instant getExpiresAt() {
+        return expiresAt;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+
+    public Instant getUpdatedAt() {
+        return updatedAt;
+    }
+
+    public void markSettled(long actualAmountMicros) {
+        this.settledMicros = actualAmountMicros;
+        this.status = ReservationStatus.SETTLED;
+        this.updatedAt = Instant.now();
+    }
+
+    public void markExpired() {
+        this.status = ReservationStatus.EXPIRED;
+        this.updatedAt = Instant.now();
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/Wallet.java" action="update">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.OneToMany;
+import jakarta.persistence.Table;
+import jakarta.persistence.Version;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+
+@Entity
+@Table(name = "wallets")
+public class Wallet {
+
+    @Id
+    @Column(name = "wallet_id", length = 64, nullable = false)
+    private String walletId;
+
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "organization_id", nullable = false)
+    private Organization organization;
+
+    @Column(name = "available_micros", nullable = false)
+    private long availableMicros;
+
+    @Column(name = "reserved_micros", nullable = false)
+    private long reservedMicros;
+
+    @Version
+    @Column(name = "version", nullable = false)
+    private long version;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    @OneToMany(mappedBy = "wallet", fetch = FetchType.LAZY)
+    private List<Reservation> reservations = new ArrayList<>();
+
+    protected Wallet() {
+    }
+
+    public Wallet(String walletId, Organization organization, long initialBalanceMicros) {
+        Instant now = Instant.now();
+        this.walletId = walletId;
+        this.organization = organization;
+        this.availableMicros = initialBalanceMicros;
+        this.reservedMicros = 0L;
+        this.version = 0L;
+        this.createdAt = now;
+        this.updatedAt = now;
+    }
+
+    public String getWalletId() {
+        return walletId;
+    }
+
+    public Organization getOrganization() {
+        return organization;
+    }
+
+    public long getAvailableMicros() {
+        return availableMicros;
+    }
+
+    public long getReservedMicros() {
+        return reservedMicros;
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+
+    public Instant getUpdatedAt() {
+        return updatedAt;
+    }
+
+    public List<Reservation> getReservations() {
+        return reservations;
+    }
+
+    public void reserve(long amountMicros) {
+        this.availableMicros = Math.subtractExact(this.availableMicros, amountMicros);
+        this.reservedMicros = Math.addExact(this.reservedMicros, amountMicros);
+        this.updatedAt = Instant.now();
+    }
+
+    public void settle(long reservedAmountMicros, long actualAmountMicros) {
+        this.reservedMicros = Math.subtractExact(this.reservedMicros, reservedAmountMicros);
+        if (actualAmountMicros < reservedAmountMicros) {
+            long refundMicros = Math.subtractExact(reservedAmountMicros, actualAmountMicros);
+            this.availableMicros = Math.addExact(this.availableMicros, refundMicros);
+        } else if (actualAmountMicros > reservedAmountMicros) {
+            long extraChargeMicros = Math.subtractExact(actualAmountMicros, reservedAmountMicros);
+            this.availableMicros = Math.subtractExact(this.availableMicros, extraChargeMicros);
+        }
+        this.updatedAt = Instant.now();
+    }
+
+    public void releaseExpiredReservation(long reservedAmountMicros) {
+        this.reservedMicros = Math.subtractExact(this.reservedMicros, reservedAmountMicros);
+        this.availableMicros = Math.addExact(this.availableMicros, reservedAmountMicros);
+        this.updatedAt = Instant.now();
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/OutboxStatus.java" action="create">
+package com.tokenvault.domain;
+
+public enum OutboxStatus {
+    UNSENT,
+    SENT
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/OutboxEvent.java" action="create">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+
+import java.time.Instant;
+
+@Entity
+@Table(name = "outbox_events")
+public class OutboxEvent {
+
+    @Id
+    @Column(name = "id", length = 64, nullable = false)
+    private String id;
+
+    @Column(name = "aggregate_type", length = 64, nullable = false)
+    private String aggregateType;
+
+    @Column(name = "aggregate_id", length = 64, nullable = false)
+    private String aggregateId;
+
+    @Column(name = "event_type", length = 64, nullable = false)
+    private String eventType;
+
+    @Column(name = "topic", length = 128, nullable = false)
+    private String topic;
+
+    @Column(name = "partition_key", length = 64, nullable = false)
+    private String partitionKey;
+
+    @Column(name = "payload", columnDefinition = "TEXT", nullable = false)
+    private String payload;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "status", length = 16, nullable = false)
+    private OutboxStatus status;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "sent_at")
+    private Instant sentAt;
+
+    protected OutboxEvent() {
+    }
+
+    public OutboxEvent(
+            String id,
+            String aggregateType,
+            String aggregateId,
+            String eventType,
+            String topic,
+            String partitionKey,
+            String payload
+    ) {
+        this.id = id;
+        this.aggregateType = aggregateType;
+        this.aggregateId = aggregateId;
+        this.eventType = eventType;
+        this.topic = topic;
+        this.partitionKey = partitionKey;
+        this.payload = payload;
+        this.status = OutboxStatus.UNSENT;
+        this.createdAt = Instant.now();
+    }
+
+    public String getId() {
+        return id;
+    }
+
+    public String getAggregateType() {
+        return aggregateType;
+    }
+
+    public String getAggregateId() {
+        return aggregateId;
+    }
+
+    public String getEventType() {
+        return eventType;
+    }
+
+    public String getTopic() {
+        return topic;
+    }
+
+    public String getPartitionKey() {
+        return partitionKey;
+    }
+
+    public String getPayload() {
+        return payload;
+    }
+
+    public OutboxStatus getStatus() {
+        return status;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+
+    public Instant getSentAt() {
+        return sentAt;
+    }
+
+    public void markSent() {
+        this.status = OutboxStatus.SENT;
+        this.sentAt = Instant.now();
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/ProcessedEvent.java" action="create">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+
+import java.time.Instant;
+
+@Entity
+@Table(name = "processed_events")
+public class ProcessedEvent {
+
+    @Id
+    @Column(name = "event_id", length = 64, nullable = false)
+    private String eventId;
+
+    @Column(name = "processed_at", nullable = false, updatable = false)
+    private Instant processedAt;
+
+    protected ProcessedEvent() {
+    }
+
+    public ProcessedEvent(String eventId) {
+        this.eventId = eventId;
+        this.processedAt = Instant.now();
+    }
+
+    public String getEventId() {
+        return eventId;
+    }
+
+    public Instant getProcessedAt() {
+        return processedAt;
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/LedgerEntry.java" action="create">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+
+import java.time.Instant;
+
+@Entity
+@Table(name = "ledger_entries")
+public class LedgerEntry {
+
+    @Id
+    @Column(name = "id", length = 64, nullable = false)
+    private String id;
+
+    @Column(name = "event_id", length = 64, nullable = false, unique = true)
+    private String eventId;
+
+    @Column(name = "reservation_id", length = 64, nullable = false)
+    private String reservationId;
+
+    @Column(name = "wallet_id", length = 64, nullable = false)
+    private String walletId;
+
+    @Column(name = "amount_micros", nullable = false)
+    private long amountMicros;
+
+    @Column(name = "event_type", length = 64, nullable = false)
+    private String eventType;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    protected LedgerEntry() {
+    }
+
+    public LedgerEntry(
+            String id,
+            String eventId,
+            String reservationId,
+            String walletId,
+            long amountMicros,
+            String eventType
+    ) {
+        this.id = id;
+        this.eventId = eventId;
+        this.reservationId = reservationId;
+        this.walletId = walletId;
+        this.amountMicros = amountMicros;
+        this.eventType = eventType;
+        this.createdAt = Instant.now();
+    }
+
+    public String getId() {
+        return id;
+    }
+
+    public String getEventId() {
+        return eventId;
+    }
+
+    public String getReservationId() {
+        return reservationId;
+    }
+
+    public String getWalletId() {
+        return walletId;
+    }
+
+    public long getAmountMicros() {
+        return amountMicros;
+    }
+
+    public String getEventType() {
+        return eventType;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/WalletSpendAnalytics.java" action="create">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+
+import java.time.Instant;
+
+@Entity
+@Table(name = "wallet_spend_analytics")
+public class WalletSpendAnalytics {
+
+    @Id
+    @Column(name = "wallet_id", length = 64, nullable = false)
+    private String walletId;
+
+    @Column(name = "total_spent_micros", nullable = false)
+    private long totalSpentMicros;
+
+    @Column(name = "settlement_count", nullable = false)
+    private long settlementCount;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    protected WalletSpendAnalytics() {
+    }
+
+    public WalletSpendAnalytics(String walletId, long totalSpentMicros, long settlementCount) {
+        this.walletId = walletId;
+        this.totalSpentMicros = totalSpentMicros;
+        this.settlementCount = settlementCount;
+        this.updatedAt = Instant.now();
+    }
+
+    public String getWalletId() {
+        return walletId;
+    }
+
+    public long getTotalSpentMicros() {
+        return totalSpentMicros;
+    }
+
+    public long getSettlementCount() {
+        return settlementCount;
+    }
+
+    public Instant getUpdatedAt() {
+        return updatedAt;
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/domain/DeadLetterEvent.java" action="create">
+package com.tokenvault.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+
+import java.time.Instant;
+
+@Entity
+@Table(name = "dead_letter_events")
+public class DeadLetterEvent {
+
+    @Id
+    @Column(name = "id", length = 64, nullable = false)
+    private String id;
+
+    @Column(name = "topic", length = 128, nullable = false)
+    private String topic;
+
+    @Column(name = "partition_key", length = 128)
+    private String partitionKey;
+
+    @Column(name = "payload", columnDefinition = "TEXT", nullable = false)
+    private String payload;
+
+    @Column(name = "error_message", columnDefinition = "TEXT")
+    private String errorMessage;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    protected DeadLetterEvent() {
+    }
+
+    public DeadLetterEvent(String id, String topic, String partitionKey, String payload, String errorMessage) {
+        this.id = id;
+        this.topic = topic;
+        this.partitionKey = partitionKey;
+        this.payload = payload;
+        this.errorMessage = errorMessage;
+        this.createdAt = Instant.now();
+    }
+
+    public String getId() {
+        return id;
+    }
+
+    public String getTopic() {
+        return topic;
+    }
+
+    public String getPartitionKey() {
+        return partitionKey;
+    }
+
+    public String getPayload() {
+        return payload;
+    }
+
+    public String getErrorMessage() {
+        return errorMessage;
+    }
+
+    public Instant getCreatedAt() {
+        return createdAt;
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/event/CreditSettledEvent.java" action="create">
+package com.tokenvault.event;
+
+import java.time.Instant;
+
+public record CreditSettledEvent(
+        String eventId,
+        String reservationId,
+        String walletId,
+        Long reservedAmountMicros,
+        Long actualAmountMicros,
+        Long refundedAmountMicros,
+        Instant occurredAt
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/event/ReservationExpiredEvent.java" action="create">
+package com.tokenvault.event;
+
+import java.time.Instant;
+
+public record ReservationExpiredEvent(
+        String eventId,
+        String reservationId,
+        String walletId,
+        Long refundedAmountMicros,
+        Instant expiredAt
+) {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/ReservationRepository.java" action="update">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.ReservationStatus;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.time.Instant;
+import java.util.List;
+
+public interface ReservationRepository extends JpaRepository<Reservation, String> {
+
+    long countByWallet_WalletIdAndStatus(String walletId, ReservationStatus status);
+
+    @Query(
+            value = """
+                    SELECT * FROM reservations
+                    WHERE status = 'RESERVED' AND expires_at <= :now
+                    ORDER BY expires_at ASC
+                    LIMIT 50
+                    FOR UPDATE SKIP LOCKED
+                    """,
+            nativeQuery = true
+    )
+    List<Reservation> findExpiredReservationsForUpdateSkipLocked(@Param("now") Instant now);
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/OutboxEventRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.OutboxEvent;
+import com.tokenvault.domain.OutboxStatus;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+
+import java.util.List;
+
+public interface OutboxEventRepository extends JpaRepository<OutboxEvent, String> {
+
+    @Query(
+            value = """
+                    SELECT * FROM outbox_events
+                    WHERE status = 'UNSENT'
+                    ORDER BY created_at ASC
+                    LIMIT 50
+                    FOR UPDATE SKIP LOCKED
+                    """,
+            nativeQuery = true
+    )
+    List<OutboxEvent> findUnsentBatchForUpdateSkipLocked();
+
+    long countByTopicAndStatus(String topic, OutboxStatus status);
+
+    List<OutboxEvent> findByAggregateId(String aggregateId);
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/ProcessedEventRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.ProcessedEvent;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.time.Instant;
+
+public interface ProcessedEventRepository extends JpaRepository<ProcessedEvent, String> {
+
+    @Modifying
+    @Query(
+            value = """
+                    INSERT INTO processed_events (event_id, processed_at)
+                    VALUES (:eventId, :processedAt)
+                    ON CONFLICT (event_id) DO NOTHING
+                    """,
+            nativeQuery = true
+    )
+    int insertIfNotExists(@Param("eventId") String eventId, @Param("processedAt") Instant processedAt);
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/LedgerEntryRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.LedgerEntry;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+import java.util.List;
+
+public interface LedgerEntryRepository extends JpaRepository<LedgerEntry, String> {
+
+    List<LedgerEntry> findByWalletId(String walletId);
+
+    long countByWalletId(String walletId);
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/WalletSpendAnalyticsRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.WalletSpendAnalytics;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.time.Instant;
+
+public interface WalletSpendAnalyticsRepository extends JpaRepository<WalletSpendAnalytics, String> {
+
+    @Modifying
+    @Query(
+            value = """
+                    INSERT INTO wallet_spend_analytics (wallet_id, total_spent_micros, settlement_count, updated_at)
+                    VALUES (:walletId, :amountMicros, 1, :updatedAt)
+                    ON CONFLICT (wallet_id) DO UPDATE
+                    SET total_spent_micros = wallet_spend_analytics.total_spent_micros + EXCLUDED.total_spent_micros,
+                        settlement_count   = wallet_spend_analytics.settlement_count + 1,
+                        updated_at         = EXCLUDED.updated_at
+                    """,
+            nativeQuery = true
+    )
+    void incrementSpend(
+            @Param("walletId") String walletId,
+            @Param("amountMicros") long amountMicros,
+            @Param("updatedAt") Instant updatedAt
+    );
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/repository/DeadLetterEventRepository.java" action="create">
+package com.tokenvault.repository;
+
+import com.tokenvault.domain.DeadLetterEvent;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface DeadLetterEventRepository extends JpaRepository<DeadLetterEvent, String> {
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/WalletService.java" action="update">
+package com.tokenvault.service;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tokenvault.config.KafkaConfig;
+import com.tokenvault.domain.Organization;
+import com.tokenvault.domain.OutboxEvent;
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.ReservationStatus;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+import com.tokenvault.dto.SettleRequest;
+import com.tokenvault.dto.SettleResponse;
+import com.tokenvault.dto.WalletResponse;
+import com.tokenvault.event.CreditSettledEvent;
+import com.tokenvault.exception.BadRequestException;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.exception.ResourceNotFoundException;
+import com.tokenvault.repository.OrganizationRepository;
+import com.tokenvault.repository.OutboxEventRepository;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.util.UUID;
+
+@Service
+public class WalletService {
+
+    private static final String DEFAULT_ORG_ID = "default-org";
+
+    private final OrganizationRepository organizationRepository;
+    private final WalletRepository walletRepository;
+    private final ReservationRepository reservationRepository;
+    private final OutboxEventRepository outboxEventRepository;
+    private final ReservationStrategy reservationStrategy;
+    private final ObjectMapper objectMapper;
+
+    public WalletService(
+            OrganizationRepository organizationRepository,
+            WalletRepository walletRepository,
+            ReservationRepository reservationRepository,
+            OutboxEventRepository outboxEventRepository,
+            ReservationStrategy reservationStrategy,
+            ObjectMapper objectMapper
+    ) {
+        this.organizationRepository = organizationRepository;
+        this.walletRepository = walletRepository;
+        this.reservationRepository = reservationRepository;
+        this.outboxEventRepository = outboxEventRepository;
+        this.reservationStrategy = reservationStrategy;
+        this.objectMapper = objectMapper;
+    }
+
+    @Transactional
+    public WalletResponse createWallet(CreateWalletRequest request) {
+        if (walletRepository.existsById(request.walletId())) {
+            throw new BadRequestException("Wallet already exists: " + request.walletId());
+        }
+
+        String orgId = (request.organizationId() == null || request.organizationId().isBlank())
+                ? DEFAULT_ORG_ID
+                : request.organizationId();
+
+        Organization organization = organizationRepository.findById(orgId)
+                .orElseThrow(() -> new ResourceNotFoundException("Organization not found: " + orgId));
+
+        Wallet wallet = new Wallet(request.walletId(), organization, request.initialBalanceMicros());
+        walletRepository.save(wallet);
+
+        return new WalletResponse(
+                wallet.getWalletId(),
+                organization.getId(),
+                wallet.getAvailableMicros(),
+                wallet.getReservedMicros()
+        );
+    }
+
+    public ReserveResponse reserve(ReserveRequest request) {
+        return reservationStrategy.reserve(request);
+    }
+
+    @Transactional
+    public SettleResponse settle(SettleRequest request) {
+        Reservation reservation = reservationRepository.findById(request.reservationId())
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Reservation not found: " + request.reservationId()
+                ));
+
+        if (reservation.getStatus() == ReservationStatus.SETTLED) {
+            throw new BadRequestException("Reservation already settled: " + request.reservationId());
+        }
+        if (reservation.getStatus() == ReservationStatus.EXPIRED) {
+            throw new BadRequestException("Reservation already expired: " + request.reservationId());
+        }
+
+        Wallet wallet = walletRepository.findByIdForUpdate(reservation.getWallet().getWalletId())
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Wallet not found: " + reservation.getWallet().getWalletId()
+                ));
+
+        long reservedAmountMicros = reservation.getReservedMicros();
+        long actualAmountMicros = request.actualAmountMicros();
+
+        if (actualAmountMicros > reservedAmountMicros) {
+            long extraNeededMicros = Math.subtractExact(actualAmountMicros, reservedAmountMicros);
+            if (wallet.getAvailableMicros() < extraNeededMicros) {
+                throw new InsufficientFundsException(
+                        "Insufficient available funds to cover settlement overage: available="
+                                + wallet.getAvailableMicros()
+                                + ", extraNeeded=" + extraNeededMicros
+                );
+            }
+        }
+
+        wallet.settle(reservedAmountMicros, actualAmountMicros);
+        walletRepository.save(wallet);
+
+        reservation.markSettled(actualAmountMicros);
+        reservationRepository.save(reservation);
+
+        long refundedAmountMicros = actualAmountMicros < reservedAmountMicros
+                ? Math.subtractExact(reservedAmountMicros, actualAmountMicros)
+                : 0L;
+
+        // Loop 5: Atomic Transactional Outbox write (NO synchronous Kafka call inside @Transactional!)
+        String eventId = UUID.randomUUID().toString();
+        CreditSettledEvent settledEvent = new CreditSettledEvent(
+                eventId,
+                reservation.getReservationId(),
+                wallet.getWalletId(),
+                reservedAmountMicros,
+                actualAmountMicros,
+                refundedAmountMicros,
+                Instant.now()
+        );
+
+        outboxEventRepository.save(new OutboxEvent(
+                eventId,
+                "RESERVATION",
+                reservation.getReservationId(),
+                "CREDIT_SETTLED",
+                KafkaConfig.TOPIC_CREDIT_SETTLED,
+                wallet.getWalletId(),
+                serialize(settledEvent)
+        ));
+
+        return new SettleResponse(
+                reservation.getReservationId(),
+                wallet.getWalletId(),
+                reservedAmountMicros,
+                actualAmountMicros,
+                refundedAmountMicros,
+                wallet.getAvailableMicros(),
+                wallet.getReservedMicros(),
+                reservation.getStatus().name()
+        );
+    }
+
+    private String serialize(Object event) {
+        try {
+            return objectMapper.writeValueAsString(event);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Failed to serialize outbox event", ex);
+        }
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/OutboxPublisher.java" action="create">
+package com.tokenvault.service;
+
+import com.tokenvault.domain.OutboxEvent;
+import com.tokenvault.repository.OutboxEventRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+@Service
+public class OutboxPublisher {
+
+    private static final Logger log = LoggerFactory.getLogger(OutboxPublisher.class);
+
+    private final OutboxEventRepository outboxEventRepository;
+    private final KafkaTemplate<String, String> kafkaTemplate;
+
+    public OutboxPublisher(
+            OutboxEventRepository outboxEventRepository,
+            KafkaTemplate<String, String> kafkaTemplate
+    ) {
+        this.outboxEventRepository = outboxEventRepository;
+        this.kafkaTemplate = kafkaTemplate;
+    }
+
+    @Scheduled(fixedDelayString = "${tokenvault.outbox.poll-delay-ms:500}")
+    @Transactional
+    public int publishPendingEvents() {
+        List<OutboxEvent> batch = outboxEventRepository.findUnsentBatchForUpdateSkipLocked();
+        if (batch.isEmpty()) {
+            return 0;
+        }
+
+        int published = 0;
+        for (OutboxEvent event : batch) {
+            try {
+                // Partition key = walletId to guarantee per-wallet ordering in Kafka
+                kafkaTemplate.send(event.getTopic(), event.getPartitionKey(), event.getPayload())
+                        .get(5, TimeUnit.SECONDS);
+                event.markSent();
+                outboxEventRepository.save(event);
+                published++;
+            } catch (Exception ex) {
+                log.warn("Kafka publish failed for outbox event {}: {}. Will retry on next poll.",
+                        event.getId(), ex.getMessage());
+                break;
+            }
+        }
+        return published;
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/LedgerProcessingService.java" action="create">
+package com.tokenvault.service;
+
+import com.tokenvault.domain.LedgerEntry;
+import com.tokenvault.event.CreditSettledEvent;
+import com.tokenvault.repository.LedgerEntryRepository;
+import com.tokenvault.repository.ProcessedEventRepository;
+import com.tokenvault.repository.WalletSpendAnalyticsRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.util.UUID;
+
+@Service
+public class LedgerProcessingService {
+
+    private static final Logger log = LoggerFactory.getLogger(LedgerProcessingService.class);
+
+    private final ProcessedEventRepository processedEventRepository;
+    private final LedgerEntryRepository ledgerEntryRepository;
+    private final WalletSpendAnalyticsRepository walletSpendAnalyticsRepository;
+
+    public LedgerProcessingService(
+            ProcessedEventRepository processedEventRepository,
+            LedgerEntryRepository ledgerEntryRepository,
+            WalletSpendAnalyticsRepository walletSpendAnalyticsRepository
+    ) {
+        this.processedEventRepository = processedEventRepository;
+        this.ledgerEntryRepository = ledgerEntryRepository;
+        this.walletSpendAnalyticsRepository = walletSpendAnalyticsRepository;
+    }
+
+    @Transactional
+    public boolean processCreditSettled(CreditSettledEvent event) {
+        Instant now = Instant.now();
+        int inserted = processedEventRepository.insertIfNotExists(event.eventId(), now);
+        if (inserted == 0) {
+            log.info("Skipping duplicate CreditSettledEvent eventId={}", event.eventId());
+            return false;
+        }
+
+        LedgerEntry entry = new LedgerEntry(
+                UUID.randomUUID().toString(),
+                event.eventId(),
+                event.reservationId(),
+                event.walletId(),
+                event.actualAmountMicros(),
+                "CREDIT_SETTLED"
+        );
+        ledgerEntryRepository.save(entry);
+        walletSpendAnalyticsRepository.incrementSpend(event.walletId(), event.actualAmountMicros(), now);
+        return true;
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/LedgerConsumer.java" action="create">
+package com.tokenvault.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tokenvault.config.KafkaConfig;
+import com.tokenvault.domain.DeadLetterEvent;
+import com.tokenvault.event.CreditSettledEvent;
+import com.tokenvault.repository.DeadLetterEventRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.annotation.DltHandler;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.annotation.RetryableTopic;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.stereotype.Component;
+
+import java.util.UUID;
+
+@Component
+public class LedgerConsumer {
+
+    private static final Logger log = LoggerFactory.getLogger(LedgerConsumer.class);
+
+    private final ObjectMapper objectMapper;
+    private final LedgerProcessingService ledgerProcessingService;
+    private final DeadLetterEventRepository deadLetterEventRepository;
+
+    public LedgerConsumer(
+            ObjectMapper objectMapper,
+            LedgerProcessingService ledgerProcessingService,
+            DeadLetterEventRepository deadLetterEventRepository
+    ) {
+        this.objectMapper = objectMapper;
+        this.ledgerProcessingService = ledgerProcessingService;
+        this.deadLetterEventRepository = deadLetterEventRepository;
+    }
+
+    @RetryableTopic(
+            attempts = "3",
+            backoff = @Backoff(delay = 1000, multiplier = 2.0),
+            dltTopicSuffix = "-dlt",
+            autoCreateTopics = "true",
+            kafkaTemplate = "kafkaTemplate"
+    )
+    @KafkaListener(topics = KafkaConfig.TOPIC_CREDIT_SETTLED, groupId = "ledger-group")
+    public void onCreditSettled(String payload) throws Exception {
+        CreditSettledEvent event = objectMapper.readValue(payload, CreditSettledEvent.class);
+
+        if (event.eventId() == null || event.eventId().isBlank()
+                || event.walletId() == null || event.walletId().isBlank()
+                || event.reservationId() == null || event.reservationId().isBlank()
+                || event.actualAmountMicros() == null) {
+            throw new IllegalArgumentException("Malformed CreditSettledEvent payload: " + payload);
+        }
+
+        ledgerProcessingService.processCreditSettled(event);
+    }
+
+    @DltHandler
+    public void handleDlt(
+            String payload,
+            @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
+            @Header(name = KafkaHeaders.RECEIVED_KEY, required = false) String key,
+            @Header(name = KafkaHeaders.EXCEPTION_MESSAGE, required = false) String errorMessage
+    ) {
+        log.error("Routing poison message to dead_letter_events from topic={} key={} payload={}",
+                topic, key, payload);
+        deadLetterEventRepository.save(new DeadLetterEvent(
+                UUID.randomUUID().toString(),
+                topic,
+                key,
+                payload,
+                errorMessage != null ? errorMessage : "Failed after 3 retry attempts"
+        ));
+    }
+}
+</file>
+
+<file path="src/main/java/com/tokenvault/service/ReservationExpiryService.java" action="create">
+package com.tokenvault.service;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tokenvault.config.KafkaConfig;
+import com.tokenvault.domain.OutboxEvent;
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.event.ReservationExpiredEvent;
+import com.tokenvault.repository.OutboxEventRepository;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+@Service
+public class ReservationExpiryService {
+
+    private final ReservationRepository reservationRepository;
+    private final WalletRepository walletRepository;
+    private final OutboxEventRepository outboxEventRepository;
+    private final ObjectMapper objectMapper;
+
+    public ReservationExpiryService(
+            ReservationRepository reservationRepository,
+            WalletRepository walletRepository,
+            OutboxEventRepository outboxEventRepository,
+            ObjectMapper objectMapper
+    ) {
+        this.reservationRepository = reservationRepository;
+        this.walletRepository = walletRepository;
+        this.outboxEventRepository = outboxEventRepository;
+        this.objectMapper = objectMapper;
+    }
+
+    @Scheduled(fixedDelayString = "${tokenvault.expiry.poll-delay-ms:5000}")
+    @Transactional
+    public int expireZombieReservations() {
+        Instant now = Instant.now();
+        List<Reservation> expired = reservationRepository.findExpiredReservationsForUpdateSkipLocked(now);
+        if (expired.isEmpty()) {
+            return 0;
+        }
+
+        for (Reservation reservation : expired) {
+            Wallet wallet = walletRepository.findByIdForUpdate(reservation.getWallet().getWalletId())
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Wallet missing for expired reservation: " + reservation.getReservationId()
+                    ));
+
+            wallet.releaseExpiredReservation(reservation.getReservedMicros());
+            walletRepository.save(wallet);
+
+            reservation.markExpired();
+            reservationRepository.save(reservation);
+
+            String eventId = UUID.randomUUID().toString();
+            ReservationExpiredEvent expiredEvent = new ReservationExpiredEvent(
+                    eventId,
+                    reservation.getReservationId(),
+                    wallet.getWalletId(),
+                    reservation.getReservedMicros(),
+                    now
+            );
+
+            outboxEventRepository.save(new OutboxEvent(
+                    eventId,
+                    "RESERVATION",
+                    reservation.getReservationId(),
+                    "RESERVATION_EXPIRED",
+                    KafkaConfig.TOPIC_RESERVATION_EXPIRED,
+                    wallet.getWalletId(),
+                    serialize(expiredEvent)
+            ));
+        }
+        return expired.size();
+    }
+
+    private String serialize(Object event) {
+        try {
+            return objectMapper.writeValueAsString(event);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Failed to serialize reservation.expired outbox event", ex);
+        }
+    }
+}
+</file>
+
+<file path="src/test/java/com/tokenvault/WalletServiceUnitTest.java" action="create">
+package com.tokenvault;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.tokenvault.config.KafkaConfig;
+import com.tokenvault.domain.Organization;
+import com.tokenvault.domain.OutboxEvent;
+import com.tokenvault.domain.OutboxStatus;
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.ReservationStatus;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.SettleRequest;
+import com.tokenvault.dto.SettleResponse;
+import com.tokenvault.dto.WalletResponse;
+import com.tokenvault.exception.BadRequestException;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.exception.ResourceNotFoundException;
+import com.tokenvault.repository.OrganizationRepository;
+import com.tokenvault.repository.OutboxEventRepository;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import com.tokenvault.service.ReservationStrategy;
+import com.tokenvault.service.WalletService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class WalletServiceUnitTest {
+
+    @Mock
+    private OrganizationRepository organizationRepository;
+
+    @Mock
+    private WalletRepository walletRepository;
+
+    @Mock
+    private ReservationRepository reservationRepository;
+
+    @Mock
+    private OutboxEventRepository outboxEventRepository;
+
+    @Mock
+    private ReservationStrategy reservationStrategy;
+
+    private WalletService walletService;
+
+    @BeforeEach
+    void setUp() {
+        ObjectMapper objectMapper = new ObjectMapper();
+        objectMapper.registerModule(new JavaTimeModule());
+        walletService = new WalletService(
+                organizationRepository,
+                walletRepository,
+                reservationRepository,
+                outboxEventRepository,
+                reservationStrategy,
+                objectMapper
+        );
+    }
+
+    @Test
+    void shouldCreateWalletForDefaultOrganization() {
+        Organization defaultOrg = new Organization("default-org", "Default Organization");
+        when(walletRepository.existsById("w-1")).thenReturn(false);
+        when(organizationRepository.findById("default-org")).thenReturn(Optional.of(defaultOrg));
+
+        WalletResponse response = walletService.createWallet(new CreateWalletRequest("w-1", null, 5_000_000L));
+
+        assertEquals("w-1", response.walletId());
+        assertEquals("default-org", response.organizationId());
+        assertEquals(5_000_000L, response.availableBalanceMicros());
+        assertEquals(0L, response.reservedBalanceMicros());
+        verify(walletRepository).save(any(Wallet.class));
+    }
+
+    @Test
+    void shouldRejectDuplicateWalletId() {
+        when(walletRepository.existsById("w-dup")).thenReturn(true);
+
+        assertThrows(BadRequestException.class,
+                () -> walletService.createWallet(new CreateWalletRequest("w-dup", null, 1_000_000L)));
+        verify(walletRepository, never()).save(any());
+    }
+
+    @Test
+    void shouldRejectMissingOrganizationOnCreateWallet() {
+        when(walletRepository.existsById("w-2")).thenReturn(false);
+        when(organizationRepository.findById("unknown-org")).thenReturn(Optional.empty());
+
+        assertThrows(ResourceNotFoundException.class,
+                () -> walletService.createWallet(new CreateWalletRequest("w-2", "unknown-org", 1_000_000L)));
+    }
+
+    @Test
+    void shouldSettleWithRefundAndWriteAtomicOutboxEvent() {
+        Organization org = new Organization("default-org", "Default Organization");
+        Wallet wallet = new Wallet("w-settle", org, 1_000_000L);
+        wallet.reserve(300_000L);
+        Reservation reservation = new Reservation("res-1", wallet, 300_000L);
+
+        when(reservationRepository.findById("res-1")).thenReturn(Optional.of(reservation));
+        when(walletRepository.findByIdForUpdate("w-settle")).thenReturn(Optional.of(wallet));
+
+        SettleResponse response = walletService.settle(new SettleRequest("res-1", 180_000L));
+
+        assertEquals(180_000L, response.settledAmountMicros());
+        assertEquals(120_000L, response.refundedAmountMicros());
+        assertEquals(820_000L, response.availableBalanceMicros());
+        assertEquals(0L, response.totalReservedBalanceMicros());
+        assertEquals(ReservationStatus.SETTLED.name(), response.status());
+
+        ArgumentCaptor<OutboxEvent> outboxCaptor = ArgumentCaptor.forClass(OutboxEvent.class);
+        verify(outboxEventRepository).save(outboxCaptor.capture());
+
+        OutboxEvent savedOutbox = outboxCaptor.getValue();
+        assertEquals(KafkaConfig.TOPIC_CREDIT_SETTLED, savedOutbox.getTopic());
+        assertEquals("w-settle", savedOutbox.getPartitionKey());
+        assertEquals(OutboxStatus.UNSENT, savedOutbox.getStatus());
+    }
+
+    @Test
+    void shouldRejectSettlingExpiredReservation() {
+        Organization org = new Organization("default-org", "Default Organization");
+        Wallet wallet = new Wallet("w-exp", org, 1_000_000L);
+        Reservation reservation = new Reservation("res-exp", wallet, 200_000L);
+        reservation.markExpired();
+
+        when(reservationRepository.findById("res-exp")).thenReturn(Optional.of(reservation));
+
+        assertThrows(BadRequestException.class,
+                () -> walletService.settle(new SettleRequest("res-exp", 100_000L)));
+        verify(outboxEventRepository, never()).save(any());
+    }
+
+    @Test
+    void shouldRejectSettlementOverageExceedingAvailableFunds() {
+        Organization org = new Organization("default-org", "Default Organization");
+        Wallet wallet = new Wallet("w-over", org, 250_000L);
+        wallet.reserve(200_000L); // available = 50_000
+        Reservation reservation = new Reservation("res-over", wallet, 200_000L);
+
+        when(reservationRepository.findById("res-over")).thenReturn(Optional.of(reservation));
+        when(walletRepository.findByIdForUpdate("w-over")).thenReturn(Optional.of(wallet));
+
+        assertThrows(InsufficientFundsException.class,
+                () -> walletService.settle(new SettleRequest("res-over", 300_000L)));
+        verify(outboxEventRepository, never()).save(any());
+    }
+}
+</file>
+
+<file path="src/test/java/com/tokenvault/TokenVaultEndToEndTest.java" action="create">
+package com.tokenvault;
+
+import com.tokenvault.config.KafkaConfig;
+import com.tokenvault.domain.OutboxEvent;
+import com.tokenvault.domain.OutboxStatus;
+import com.tokenvault.domain.Reservation;
+import com.tokenvault.domain.ReservationStatus;
+import com.tokenvault.domain.Wallet;
+import com.tokenvault.domain.WalletSpendAnalytics;
+import com.tokenvault.dto.CreateWalletRequest;
+import com.tokenvault.dto.ReserveRequest;
+import com.tokenvault.dto.ReserveResponse;
+import com.tokenvault.dto.SettleRequest;
+import com.tokenvault.exception.InsufficientFundsException;
+import com.tokenvault.repository.DeadLetterEventRepository;
+import com.tokenvault.repository.LedgerEntryRepository;
+import com.tokenvault.repository.OutboxEventRepository;
+import com.tokenvault.repository.ProcessedEventRepository;
+import com.tokenvault.repository.ReservationRepository;
+import com.tokenvault.repository.WalletRepository;
+import com.tokenvault.repository.WalletSpendAnalyticsRepository;
+import com.tokenvault.service.ReservationExpiryService;
+import com.tokenvault.service.WalletService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
+import org.testcontainers.utility.DockerImageName;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@Testcontainers
+@SpringBootTest(properties = {
+        "spring.datasource.hikari.maximum-pool-size=25",
+        "spring.kafka.listener.auto-startup=true",
+        "tokenvault.scheduling.enabled=true",
+        "tokenvault.outbox.poll-delay-ms=200",
+        "tokenvault.expiry.poll-delay-ms=60000"
+})
+class TokenVaultEndToEndTest {
+
+    @Container
+    static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
+            .withDatabaseName("tokenvault")
+            .withUsername("tokenvault")
+            .withPassword("tokenvault");
+
+    @Container
+    static final KafkaContainer KAFKA = new KafkaContainer(DockerImageName.parse("apache/kafka:3.8.1"));
+
+    @DynamicPropertySource
+    static void configureProperties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        registry.add("spring.datasource.username", POSTGRES::getUsername);
+        registry.add("spring.datasource.password", POSTGRES::getPassword);
+        registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
+        registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+    }
+
+    @Autowired
+    private WalletService walletService;
+
+    @Autowired
+    private ReservationExpiryService reservationExpiryService;
+
+    @Autowired
+    private WalletRepository walletRepository;
+
+    @Autowired
+    private ReservationRepository reservationRepository;
+
+    @Autowired
+    private OutboxEventRepository outboxEventRepository;
+
+    @Autowired
+    private LedgerEntryRepository ledgerEntryRepository;
+
+    @Autowired
+    private ProcessedEventRepository processedEventRepository;
+
+    @Autowired
+    private WalletSpendAnalyticsRepository walletSpendAnalyticsRepository;
+
+    @Autowired
+    private DeadLetterEventRepository deadLetterEventRepository;
+
+    @Autowired
+    private KafkaTemplate<String, String> kafkaTemplate;
+
+    @Test
+    void shouldProveConcurrencyOutboxIdempotencyDlqAndZombieExpiryEndToEnd() throws Exception {
+        String walletId = "wallet-e2e-" + UUID.randomUUID();
+        long initialBalance = 1_000_000L; // $1.00
+        long reserveAmount = 200_000L;    // $0.20
+        long settleAmount = 150_000L;     // $0.15 (refund $0.05 each)
+        int threadCount = 20;
+
+        walletService.createWallet(new CreateWalletRequest(walletId, null, initialBalance));
+
+        // 1. Fire 20 concurrent reservations against a $1.00 wallet
+        ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+        CountDownLatch readyLatch = new CountDownLatch(threadCount);
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(threadCount);
+
+        List<String> winningReservationIds = new CopyOnWriteArrayList<>();
+        AtomicInteger insufficientFundsCount = new AtomicInteger();
+        AtomicInteger unexpectedErrors = new AtomicInteger();
+
+        for (int i = 0; i < threadCount; i++) {
+            executor.submit(() -> {
+                readyLatch.countDown();
+                try {
+                    startLatch.await();
+                    ReserveResponse res = walletService.reserve(new ReserveRequest(walletId, reserveAmount));
+                    winningReservationIds.add(res.reservationId());
+                } catch (InsufficientFundsException ex) {
+                    insufficientFundsCount.incrementAndGet();
+                } catch (Exception ex) {
+                    unexpectedErrors.incrementAndGet();
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+        }
+
+        assertTrue(readyLatch.await(10, TimeUnit.SECONDS));
+        startLatch.countDown();
+        assertTrue(doneLatch.await(30, TimeUnit.SECONDS));
+        executor.shutdownNow();
+
+        assertEquals(5, winningReservationIds.size(), "Exactly 5 concurrent reservations must succeed");
+        assertEquals(15, insufficientFundsCount.get(), "Exactly 15 must fail with 402");
+        assertEquals(0, unexpectedErrors.get(), "Zero unexpected errors");
+
+        // 2. Settle all 5 winning reservations (writes 5 UNSENT rows to outbox_events atomically)
+        for (String resId : winningReservationIds) {
+            walletService.settle(new SettleRequest(resId, settleAmount));
+        }
+
+        Wallet settledWallet = walletRepository.findById(walletId).orElseThrow();
+        assertEquals(250_000L, settledWallet.getAvailableMicros(), "5 x $0.05 refunded = $0.25 available");
+        assertEquals(0L, settledWallet.getReservedMicros(), "All 5 holds settled");
+
+        // 3. Await OutboxPublisher -> Kafka -> Idempotent LedgerConsumer
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
+            assertEquals(5L, ledgerEntryRepository.countByWalletId(walletId));
+            WalletSpendAnalytics analytics = walletSpendAnalyticsRepository.findById(walletId).orElseThrow();
+            assertEquals(750_000L, analytics.getTotalSpentMicros());
+            assertEquals(5L, analytics.getSettlementCount());
+            assertEquals(5L, outboxEventRepository.countByTopicAndStatus(
+                    KafkaConfig.TOPIC_CREDIT_SETTLED, OutboxStatus.SENT));
+        });
+
+        // 4. Loop 6 Sabotage A Proof: Replay an already-processed event -> must NOT double-charge analytics
+        OutboxEvent replayedEvent = outboxEventRepository.findByAggregateId(winningReservationIds.get(0)).get(0);
+        kafkaTemplate.send(KafkaConfig.TOPIC_CREDIT_SETTLED, walletId, replayedEvent.getPayload())
+                .get(5, TimeUnit.SECONDS);
+
+        // Give consumer time to receive the duplicate, then verify totals are unchanged
+        Thread.sleep(1500);
+        assertEquals(5L, ledgerEntryRepository.countByWalletId(walletId));
+        assertEquals(750_000L,
+                walletSpendAnalyticsRepository.findById(walletId).orElseThrow().getTotalSpentMicros());
+
+        // 5. Loop 6 Sabotage B Proof: Send poison pill -> must route to dead_letter_events after 3 retries
+        kafkaTemplate.send(KafkaConfig.TOPIC_CREDIT_SETTLED, walletId, "{\"broken\": true}")
+                .get(5, TimeUnit.SECONDS);
+
+        await().atMost(Duration.ofSeconds(25)).untilAsserted(() ->
+                assertTrue(deadLetterEventRepository.count() >= 1,
+                        "Poison message must be persisted in dead_letter_events")
+        );
+
+        // 6. Loop 7 Proof: Zombie Hold TTL expiry refunds reserved_micros and writes reservation.expired outbox event
+        Wallet walletBeforeZombie = walletRepository.findById(walletId).orElseThrow();
+        walletBeforeZombie.reserve(100_000L); // available: 150_000, reserved: 100_000
+        walletRepository.save(walletBeforeZombie);
+
+        String zombieId = "zombie-res-" + UUID.randomUUID();
+        Reservation zombie = new Reservation(
+                zombieId,
+                walletBeforeZombie,
+                100_000L,
+                Instant.now().minusSeconds(60)
+        );
+        reservationRepository.save(zombie);
+
+        int expiredCount = reservationExpiryService.expireZombieReservations();
+        assertEquals(1, expiredCount);
+
+        Wallet walletAfterExpiry = walletRepository.findById(walletId).orElseThrow();
+        Reservation expiredReservation = reservationRepository.findById(zombieId).orElseThrow();
+
+        assertEquals(ReservationStatus.EXPIRED, expiredReservation.getStatus());
+        assertEquals(250_000L, walletAfterExpiry.getAvailableMicros(), "Zombie hold must be refunded");
+        assertEquals(0L, walletAfterExpiry.getReservedMicros(), "Reserved balance must return to 0");
+
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertTrue(outboxEventRepository.countByTopicAndStatus(
+                        KafkaConfig.TOPIC_RESERVATION_EXPIRED, OutboxStatus.SENT) >= 1,
+                        "reservation.expired outbox event must be published to Kafka")
+        );
+    }
+}
+</file>
+
+<command cwd="." reason="Run full unit tests, concurrency tests, and PostgreSQL + Kafka Testcontainers E2E verification">
+mvn clean verify
+</command>
+
+<patch_complete />

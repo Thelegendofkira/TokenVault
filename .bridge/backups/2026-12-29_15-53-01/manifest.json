@@ -1,0 +1,165 @@
+{
+  "runId": "2026-12-29_15-53-01",
+  "timestamp": "2026-12-29T10:23:03.428Z",
+  "summary": "Implement Loops 5, 6, and 7: Flyway V3 migration (outbox_events, processed_events, ledger_entries, wallet_spend_analytics, dead_letter_events, reservation expires_at), Transactional Outbox + FOR UPDATE SKIP LOCKED OutboxPublisher, Idempotent LedgerConsumer with @RetryableTopic + @DltHandler, Zombie Hold ReservationExpiryService, pure Mockito unit tests, and full PostgreSQL + Kafka Testcontainers E2E test.",
+  "entries": [
+    {
+      "path": "pom.xml",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/pom.xml"
+    },
+    {
+      "path": "src/main/resources/application.yml",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/resources/application.yml"
+    },
+    {
+      "path": "src/test/resources/application-test.yml",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/test/resources/application-test.yml"
+    },
+    {
+      "path": "src/main/resources/db/migration/V3__outbox_ledger_dlq_and_expiry.sql",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/config/KafkaConfig.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/config/SchedulingConfig.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/ReservationStatus.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/domain/ReservationStatus.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Reservation.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/domain/Reservation.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Wallet.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/domain/Wallet.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/OutboxStatus.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/OutboxEvent.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/ProcessedEvent.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/LedgerEntry.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/WalletSpendAnalytics.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/DeadLetterEvent.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/event/CreditSettledEvent.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/event/ReservationExpiredEvent.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/ReservationRepository.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/repository/ReservationRepository.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/OutboxEventRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/ProcessedEventRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/LedgerEntryRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/WalletSpendAnalyticsRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/DeadLetterEventRepository.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/WalletService.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/service/WalletService.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/OutboxPublisher.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/LedgerProcessingService.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/LedgerConsumer.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/ReservationExpiryService.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/test/java/com/tokenvault/WalletServiceUnitTest.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/test/java/com/tokenvault/TokenVaultEndToEndTest.java",
+      "action": "create",
+      "existedBefore": false
+    }
+  ]
+}

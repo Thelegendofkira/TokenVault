@@ -1,0 +1,84 @@
+{
+  "runId": "2026-12-29_14-31-44",
+  "timestamp": "2026-12-29T09:02:35.324Z",
+  "summary": "Implement both Optimistic Locking (@Version, Flyway V2 migration, @Retryable max 3 attempts, HTTP 409 mapping) and Pessimistic Locking (@Lock PESSIMISTIC_WRITE / SELECT FOR UPDATE) behind Spring @Profile strategies, and add 20-thread concurrency tests for both profiles.",
+  "entries": [
+    {
+      "path": "pom.xml",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/pom.xml"
+    },
+    {
+      "path": "src/main/resources/db/migration/V2__add_wallet_version.sql",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/TokenVaultApplication.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/TokenVaultApplication.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/domain/Wallet.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/domain/Wallet.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/repository/WalletRepository.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/repository/WalletRepository.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/exception/GlobalExceptionHandler.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/exception/GlobalExceptionHandler.java"
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/ReservationStrategy.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/PessimisticReservationStrategy.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/OptimisticReservationExecutor.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/OptimisticReservationStrategy.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/main/java/com/tokenvault/service/WalletService.java",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/src/main/java/com/tokenvault/service/WalletService.java"
+    },
+    {
+      "path": "src/test/java/com/tokenvault/WalletPessimisticLockingTest.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "src/test/java/com/tokenvault/WalletOptimisticLockingTest.java",
+      "action": "create",
+      "existedBefore": false
+    },
+    {
+      "path": "description.md",
+      "action": "update",
+      "existedBefore": true,
+      "backupRelPath": "files/description.md"
+    }
+  ]
+}
